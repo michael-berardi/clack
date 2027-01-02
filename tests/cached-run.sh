@@ -5,6 +5,7 @@ set -euo pipefail
 CLACK="${CLACK:-$(cd "$(dirname "$0")/.." && pwd)/build/clack}"
 W="$(mktemp -d "${TMPDIR:-/tmp}/clack-cached-run.XXXXXX")"; trap 'touch "$W/go"; wait; rm -rf "$W"' EXIT
 export CLACK_CACHE_DIR="$W/cache"
+export CLACK_NO_HOST=1
 fail() { echo "FAIL $*"; exit 1; }
 cd "$W"; mac=""; [ "$(uname)" != Darwin ] || mac=1
 runs() { find cache/runs -type f | wc -l | tr -d ' '; }

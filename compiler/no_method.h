@@ -78,7 +78,8 @@ char *clack_near_text_method(Arena *a, const char *name) {
 static void cannot_lower(CG *g, Expr *e, Text full) {
     static const char *const macros[]={"println","print","eprintln","eprint","panic","todo","unreachable","unimplemented","assert","assert_eq","assert_ne","format","vec"};
     static const struct { const char *from,*note; } others[]={  /* what is asked for by the name it has elsewhere */
-        {"regex::Regex::","Clack has no compiled `Regex`: use `std::regex::is_match(pattern, text)` or `std::regex::replace_all(pattern, text, with)`."},
+#define NO_REGEX "Clack has no compiled `Regex`: call `std::regex::is_match(pattern, text)`, `std::regex::find(pattern, text)`, `std::regex::find_all(pattern, text)`, `std::regex::captures(pattern, text)` or `std::regex::replace_all(pattern, text, with)` with the pattern as a text. Each thread keeps what it compiled, so a pattern in a loop costs nothing extra."
+        {"regex::Regex::",NO_REGEX},{"Regex::",NO_REGEX},
         {"io::read_all_stdin","All of the standard input is `std::io::read_stdin()`."},{"io::read_all","All of the standard input is `std::io::read_stdin()`."},{"io::stdin_to_string","All of the standard input is `std::io::read_stdin()`."}};
     Text hint=NULL,path=starts(full,"std::")?full+5:full;
     for (size_t i=0;i<sizeof(macros)/sizeof(macros[0]);i++) if (eq(full,macros[i])) {

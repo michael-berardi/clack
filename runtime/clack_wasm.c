@@ -47,6 +47,12 @@ void *clack_w_move(void *to, const void *from, word n) { return clack_w_copy(to,
 void *clack_w_fill(void *to, int c, word n) { __builtin_memset(to, c, n); return to; }
 int clack_w_compare(const void *a_, const void *b_, word n) {
     const uint8_t *a = a_, *b = b_;
+#ifdef __wasm_simd128__
+    for (; n >= 16; a += 16, b += 16, n -= 16) {
+        unsigned other = wasm_i8x16_bitmask(wasm_i8x16_ne(wasm_v128_load(a), wasm_v128_load(b)));
+        if (other) { int i = __builtin_ctz(other); return a[i] < b[i] ? -1 : 1; }
+    }
+#endif
     for (; n >= 8; a += 8, b += 8, n -= 8) {
         uint64_t x = LOAD(uint64_t, a), y = LOAD(uint64_t, b);
         if (x != y) { x = __builtin_bswap64(x); y = __builtin_bswap64(y); return x < y ? -1 : 1; }
@@ -1673,6 +1679,9 @@ __attribute__((export_name("clack_alloc"))) void *clack_w_host_alloc(word n) { r
 __attribute__((export_name("clack_free"))) void clack_w_host_free(void *p, word n) { (void)n; clack_w_free(p); }
 static bool valid_utf8(const uint8_t *s, word n) {
     for (word i = 0; i < n; ) {
+#ifdef __wasm_simd128__
+        while (n - i >= 16 && !wasm_i8x16_bitmask(wasm_v128_load(s + i))) i += 16;
+#endif
         while (n - i >= 8 && !(LOAD(uint64_t, s + i) & 0x8080808080808080ull)) i += 8;
         if (i == n) break;
         uint8_t c = s[i++];

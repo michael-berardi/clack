@@ -116,7 +116,7 @@ fn take(n: u32, stock: u32) -> u32 requires { n <= stock } ensures { result <= s
 fn mid(a: i32, b: i32) -> i32 requires { a <= b } ensures { result >= a && result <= b } { (a + b) / 2 }
 fn joined(a: &str, b: String) -> String ensures { result.len() == a.len() + b.len() } { format!("{}{}", a, b) }
 fn of_file(f: std::fs::File) -> u32 ensures { result > 0 } { 1 }
-fn never(x: u64) -> u64 requires { x ^ 5 == 700000000007 } ensures { result == x } { x }
+fn never(x: u64) -> u64 requires { x ^ 5 == 700000000007 } ensures { result ^ 5 == 700000000007 } { x }
 fn helper(x: i64) -> i64 { if x == 12345 { panic!("not this one") } else { x } }
 fn calls(x: i64) -> i64 requires { x > 0 && x < 100000 } ensures { result >= 0 } { helper(x); 1 }
 fn main() { println!("{} {} {}", clamp(1, 2, 3), take(1, 2), mid(1, 2)); }

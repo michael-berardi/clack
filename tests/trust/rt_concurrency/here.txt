@@ -1,0 +1,17 @@
+Ok(true)
+false
+drop 1 false
+Ok(1)
+drop 3 true
+Err("task panicked: big 3") false
+drop 8 true
+inner Err("task panicked: big 8")
+drop 7 false
+Ok(12)
+kept 100
+true true Some("sent") None
+Some(9)
+None
+Some(4)
+10000
+drop 100 false

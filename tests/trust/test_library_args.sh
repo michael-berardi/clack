@@ -39,7 +39,7 @@ for name, (symbol, abi) in have.items():
     if not symbol or abi in ('MATH', 'RUN', 'SPAWN', 'RUN_TIMEOUT', 'EXIT_PROC', 'TASK') or not m: continue
     inside = re.sub(r'\([^()]*\)', '', m.group(1)).strip()
     count = 0 if inside in ('', 'void') else len(inside.split(','))
-    count -= {'READ_OUT': 2, 'WRITE_OUT': 1, 'ENV_OUT': 1, 'PARSE_OUT': 1, 'FLAG_OUT': 1, 'BYTES': 1}.get(abi, 0); seen += 1
+    count -= {'READ_OUT': 2, 'PAIR_OUT': 2, 'WRITE_OUT': 1, 'ENV_OUT': 1, 'PARSE_OUT': 1, 'FLAG_OUT': 1, 'BYTES': 1}.get(abi, 0); seen += 1
     if functions[name] != (count, count): wrong.append((name, functions[name], count))
 say(seen > 120 and not wrong, f'{seen} of them agree with the C function behind them', str(wrong))
 methods = {of: t for of, t in takes.items() if '::' not in of}; names = sorted({n for t in methods.values() for n in t})

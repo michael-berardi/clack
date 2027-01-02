@@ -29,7 +29,7 @@
 
 /* SHA-256's inner step (FIPS 180-4, sections 4.1.2, 4.2.2 and 6.2). The compiler uses it too, by including only this part of
  * the file (CLACK_SHA_ONLY). On 64-bit ARM it uses the processor's own SHA-256 instructions when they are there: always on a
- * Mac; on Linux the kernel says so while the program runs. Everywhere else it is plain C. */
+ * Mac; on Linux the kernel says so while the program runs. On x86-64 the processor says so itself. Everywhere else it is plain C. */
 #include <float.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -50,6 +50,12 @@
 #define CLACK_SHA_TARGET __attribute__((target("+crypto")))
 #endif
 #endif
+#endif
+
+#if defined(__x86_64__) && ((defined(__clang__) && __clang_major__ >= 7) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 7))
+#include <cpuid.h>
+#include <smmintrin.h>
+#define CLACK_SHA_X86 1
 #endif
 
 static const uint32_t clack_sha_k[64] = {
@@ -148,14 +154,72 @@ static void clack_sha_plain(uint32_t *state, const uint8_t *block, size_t count)
 #undef CLACK_SHA_FOUR
 #endif
 
+#ifdef CLACK_SHA_X86
+/* The state is kept as the instructions want it: a, b, e, f and c, d, g, h. By their own names, as <immintrin.h> takes long to read. */
+#define CLACK_SHA_ROUNDS(w, at) do { \
+        __m128i wk_ = _mm_add_epi32(w, _mm_loadu_si128((const __m128i *)(const void *)(clack_sha_k + (at)))); \
+        cdgh = (__m128i)__builtin_ia32_sha256rnds2((__v4si)cdgh, (__v4si)abef, (__v4si)wk_); \
+        abef = (__m128i)__builtin_ia32_sha256rnds2((__v4si)abef, (__v4si)cdgh, (__v4si)_mm_shuffle_epi32(wk_, 0x0E)); \
+    } while (0)
+#define CLACK_SHA_NEXT(a, b, c, d) (__m128i)__builtin_ia32_sha256msg2((__v4si)_mm_add_epi32( \
+        (__m128i)__builtin_ia32_sha256msg1((__v4si)(a), (__v4si)(b)), _mm_alignr_epi8(d, c, 4)), (__v4si)(d))
+#define CLACK_SHA_LOAD(p) _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(const void *)(p)), turn)
+__attribute__((target("sha,sse4.1"))) static void clack_sha_x86(uint32_t *state, const uint8_t *block, size_t count) {
+    const __m128i turn = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+    __m128i x = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(const void *)state), 0xB1);
+    __m128i y = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(const void *)(state + 4)), 0x1B);
+    __m128i abef = _mm_alignr_epi8(x, y, 8), cdgh = _mm_blend_epi16(y, x, 0xF0);
+    for (; count--; block += 64) {
+        __m128i a0 = abef, c0 = cdgh;
+        __m128i w0 = CLACK_SHA_LOAD(block), w1 = CLACK_SHA_LOAD(block + 16);
+        __m128i w2 = CLACK_SHA_LOAD(block + 32), w3 = CLACK_SHA_LOAD(block + 48);
+        for (unsigned i = 0; i < 48; i += 16) {
+            CLACK_SHA_ROUNDS(w0, i);
+            w0 = CLACK_SHA_NEXT(w0, w1, w2, w3);
+            CLACK_SHA_ROUNDS(w1, i + 4);
+            w1 = CLACK_SHA_NEXT(w1, w2, w3, w0);
+            CLACK_SHA_ROUNDS(w2, i + 8);
+            w2 = CLACK_SHA_NEXT(w2, w3, w0, w1);
+            CLACK_SHA_ROUNDS(w3, i + 12);
+            w3 = CLACK_SHA_NEXT(w3, w0, w1, w2);
+        }
+        CLACK_SHA_ROUNDS(w0, 48);
+        CLACK_SHA_ROUNDS(w1, 52);
+        CLACK_SHA_ROUNDS(w2, 56);
+        CLACK_SHA_ROUNDS(w3, 60);
+        abef = _mm_add_epi32(abef, a0);
+        cdgh = _mm_add_epi32(cdgh, c0);
+    }
+    x = _mm_shuffle_epi32(abef, 0x1B); y = _mm_shuffle_epi32(cdgh, 0xB1);
+    _mm_storeu_si128((__m128i *)(void *)state, _mm_blend_epi16(x, y, 0xF0));
+    _mm_storeu_si128((__m128i *)(void *)(state + 4), _mm_alignr_epi8(y, x, 8));
+}
+#undef CLACK_SHA_ROUNDS
+#undef CLACK_SHA_NEXT
+#undef CLACK_SHA_LOAD
+static int clack_sha_there(void) {
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & (1u << 9)) || !(c & (1u << 19))) return 0;  /* SSSE3, SSE4.1 */
+    return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & (1u << 29)) != 0;
+}
+#elif defined(CLACK_SHA_ARM) && CLACK_SHA_ARM == 2
+static int clack_sha_there(void) { return (getauxval(AT_HWCAP) & (1UL << 6)) != 0; }  /* HWCAP_SHA2 */
+#endif
+
 static inline void clack_sha_blocks(uint32_t *state, const uint8_t *block, size_t count) {
-#if !defined(CLACK_SHA_ARM)
+#if defined(CLACK_SHA_X86) || (defined(CLACK_SHA_ARM) && CLACK_SHA_ARM == 2)
+    /* Asked once; two threads that ask at the same time get the same answer. */
+    static int there;  /* 0: not known yet, 1: no, 2: yes */
+    int is = __atomic_load_n(&there, __ATOMIC_RELAXED);
+    if (!is) __atomic_store_n(&there, is = 1 + clack_sha_there(), __ATOMIC_RELAXED);
+    if (is == 1) { clack_sha_plain(state, block, count); return; }
+#endif
+#if defined(CLACK_SHA_X86)
+    clack_sha_x86(state, block, count);
+#elif !defined(CLACK_SHA_ARM)
     clack_sha_plain(state, block, count);
-#elif CLACK_SHA_ARM == 1
-    clack_sha_arm(state, block, count);
 #else
-    if (getauxval(AT_HWCAP) & (1UL << 6)) clack_sha_arm(state, block, count);  /* HWCAP_SHA2 */
-    else clack_sha_plain(state, block, count);
+    clack_sha_arm(state, block, count);
 #endif
 }
 
@@ -172,6 +236,9 @@ static inline void clack_sha_blocks(uint32_t *state, const uint8_t *block, size_
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #define CLACK_NEON 1
+#endif
+#ifdef __wasm_simd128__
+#include <wasm_simd128.h>
 #endif
 #ifdef CLACK_OS_WINDOWS
 #include "clack_win.h"
@@ -936,19 +1003,38 @@ ClackString clack_str_with_capacity(size_t n) { ClackString s = clack_str_new();
 ClackString clack_str_trim_start(ClackString s) { return clack_str_clone(clack_str_trimmed_start(s)); }
 ClackString clack_str_trim_end(ClackString s) { return clack_str_clone(clack_str_trimmed_end(s)); }
 
-ClackString clack_str_to_lower(ClackString s) {
-    ClackString r = clack_str_clone(s);
-    for (size_t i = 0; i < r.len; ++i)
-        if (r.data[i] >= 'A' && r.data[i] <= 'Z') r.data[i] += 'a' - 'A';
+/* A copy in which the 26 letters from `first` have the other case, 16 or more bytes at once. */
+static ClackString other_case(ClackString s, uint8_t first) {
+    ClackString r = str_buffer(s.len);
+    const uint8_t *from = (const uint8_t *)s.data;
+    uint8_t *to = (uint8_t *)r.data;
+    size_t n = s.len, i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const uint8x16_t low = vdupq_n_u8(first), many = vdupq_n_u8(26), flip = vdupq_n_u8(0x20);
+    for (; n - i >= 32; i += 32) {
+        uint8x16_t a = vld1q_u8(from + i), b = vld1q_u8(from + i + 16);
+        vst1q_u8(to + i, veorq_u8(a, vandq_u8(vcltq_u8(vsubq_u8(a, low), many), flip)));
+        vst1q_u8(to + i + 16, veorq_u8(b, vandq_u8(vcltq_u8(vsubq_u8(b, low), many), flip)));
+    }
+    for (; n - i >= 16; i += 16) {
+        uint8x16_t a = vld1q_u8(from + i);
+        vst1q_u8(to + i, veorq_u8(a, vandq_u8(vcltq_u8(vsubq_u8(a, low), many), flip)));
+    }
+#elif defined(__SSE2__)
+    /* There is only a signed comparison: the letters are moved to the lowest 26 numbers. */
+    const __m128i low = _mm_set1_epi8((char)(first + 128)), end = _mm_set1_epi8(-128 + 26), flip = _mm_set1_epi8(0x20);
+    for (; n - i >= 16; i += 16) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(const void *)(from + i));
+        _mm_storeu_si128((__m128i *)(void *)(to + i), _mm_xor_si128(a, _mm_and_si128(_mm_cmplt_epi8(_mm_sub_epi8(a, low), end), flip)));
+    }
+#endif
+    for (; i < n; ++i) to[i] = from[i] ^ (uint8_t)(((uint8_t)(from[i] - first) < 26) << 5);
+    to[n] = 0;
+    r.len = n;
     return r;
 }
-
-ClackString clack_str_to_upper(ClackString s) {
-    ClackString r = clack_str_clone(s);
-    for (size_t i = 0; i < r.len; ++i)
-        if (r.data[i] >= 'a' && r.data[i] <= 'z') r.data[i] -= 'a' - 'A';
-    return r;
-}
+ClackString clack_str_to_lower(ClackString s) { return other_case(s, 'A'); }
+ClackString clack_str_to_upper(ClackString s) { return other_case(s, 'a'); }
 
 ClackString clack_str_replace(ClackString s, ClackString from, ClackString to) {
     if (!from.len) {
@@ -2132,6 +2218,9 @@ static uint64_t bytes_like(const char *p, size_t n, char c) {
     const __m128i like = _mm_set1_epi8(c);
     for (int i = 0; i < 4; ++i)
         is |= (uint64_t)(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)(p + 16 * i)), like)) << (16 * i);
+#elif defined(__wasm_simd128__)
+    const v128_t like = wasm_i8x16_splat((int8_t)c);
+    for (int i = 0; i < 4; ++i) is |= (uint64_t)wasm_i8x16_bitmask(wasm_i8x16_eq(wasm_v128_load(p + 16 * i), like)) << (16 * i);
 #else
     for (int i = 0; i < 64; ++i) is |= (uint64_t)(p[i] == c) << i;
 #endif
@@ -2225,11 +2314,19 @@ ClackVec clack_str_lines_packed(ClackString s) { return all_packed(s, clack_cut_
 
 ClackString clack_str_join(ClackVec parts, ClackString sep) {
     REQUIRE(!parts.len || parts.elem_size == sizeof(ClackString), "expected vector of strings");
-    ClackString out = clack_str_new();
+    if (!parts.len) return clack_str_new();
+    const ClackString *part = (const ClackString *)(const void *)parts.data;
+    size_t all = size_mul(sep.len, parts.len - 1);
+    for (size_t i = 0; i < parts.len; ++i) all = size_add(all, part[i].len);
+    if (!all) return clack_str_new();
+    ClackString out = str_buffer(all);
+    char *to = out.data;
     for (size_t i = 0; i < parts.len; ++i) {
-        if (i) clack_str_push_str(&out, sep);
-        clack_str_push_str(&out, ((ClackString *)parts.data)[i]);
+        if (i && sep.len) { if (sep.len == 1) *to = *sep.data; else copy_short(to, sep.data, sep.len); to += sep.len; }
+        if (part[i].len) { copy_short(to, part[i].data, part[i].len); to += part[i].len; }
     }
+    *to = 0;
+    out.len = all;
     return out;
 }
 
@@ -2625,7 +2722,13 @@ static int hex_digit(char c) {
  * texts apart from them. A value never moves, for a program may hold one while it changes what is around it: the first change makes a
  * list or an object `spread`, with pointers to the values where they are. A value made one by one is a block of its own (`alone`), and so
  * are its text (`loose`) and its pointers. Before the values or pointers stands a JsonBlock; what has none is empty and in no arena.
- * What is `plain` lies in an arena and can be written as it is. */
+ * What is `plain` lies in an arena and can be written as it is.
+ *
+ * A copy of a large part is a view: a handle with an arena of its own, whose block is still that of the original. What a view hands out is
+ * its own, one level at a time (json_fill), for a program may change what it is handed; texts and names stay where they are, so a view keeps
+ * the arenas it shows (`of`). Only an arena that nothing has changed is shown (`changed`), so all its blocks are flat; before its first
+ * change all views get blocks of their own, and a view does before its own (json_changes). Two threads may have a view and its original:
+ * the block of another arena is looked at only under the lock of the `top` arena, and a block is put in place in one step. */
 #define JSON_SLAB_SIZE 4096u
 #define JSON_MOST_SLAB_SIZE ((size_t)1 << 20)
 #ifndef JSON_NAMES
@@ -2644,15 +2747,31 @@ struct ClackJsonArena {
     JsonKey *names;          /* of the values in flat objects, each with the number of its name: many have the same ones */
     uint32_t named, names_room;
     bool mixed;              /* something in it is alone, and is to be freed on its own */
+    bool changed;            /* or not all flat: copies are no views */
+    bool listed, watched;    /* a view that may have blocks of others; some view has blocks of this one */
     JsonBlock none;          /* of the lists and objects in it that are empty */
+    ClackJsonArena *of, *top;            /* what it is a view of, and where that ends; itself if it is none */
+    ClackJsonArena *before, *after;      /* the views that are `listed`, from top->after on */
+    unsigned depth;
+    size_t shown;            /* the size `top` had when nothing had changed it */
+    int refs;                /* its handle, and the views that are `of` it */
+    int reading;             /* of `top`: how many read blocks of others; -1: one fills in blocks */
 };
 typedef struct { JsonKey key; ClackJson *val; } JsonPair;
 
+/* Before an arena is room for its handle, the value that holds all others in it. */
 static ClackJsonArena *json_arena_new(size_t size) {
     unsigned char *data = clack_alloc(size);
-    ClackJsonArena *a = (ClackJsonArena *)(void *)data;
-    *a = (ClackJsonArena){data + sizeof *a, NULL, 0, size - sizeof *a, size * 4, size, NULL, NULL, 0, 0, false, {a, 0}};
+    ClackJsonArena *a = (ClackJsonArena *)(void *)(data + sizeof(ClackJson));
+    size_t used = sizeof(ClackJson) + sizeof *a;
+    *a = (ClackJsonArena){.cursor = data + used, .left = size - used, .next = size * 4, .size = size, .none = {a, 0}, .top = a, .refs = 1};
     return a;
+}
+static inline ClackJson *json_handle(ClackJsonArena *a) { return (ClackJson *)(void *)a - 1; }
+static ClackJson *json_root(ClackJsonArena *a, ClackJson of) {
+    ClackJson *v = json_handle(a);
+    *v = of; v->alone = v->root = 1;
+    return v;
 }
 static __attribute__((noinline)) void json_arena_extend(ClackJsonArena *a, size_t need) {
     size_t bytes = size_add(sizeof(JsonSlab) + 8, need);
@@ -2716,9 +2835,13 @@ static inline const char *json_copy_open(ClackJsonArena *a, const char *s, size_
     return data;
 }
 static void json_arena_free(ClackJsonArena *a) {
-    for (JsonSlab *slab = a->extra, *next; slab; slab = next) { next = slab->next; free(slab); }
-    free(a->names);
-    free(a);
+    while (a && __atomic_fetch_sub(&a->refs, 1, __ATOMIC_ACQ_REL) == 1) {
+        ClackJsonArena *of = a->of;
+        for (JsonSlab *slab = a->extra, *next; slab; slab = next) { next = slab->next; free(slab); }
+        if (!of) free(a->names);
+        free(json_handle(a));
+        a = of;
+    }
 }
 
 static inline bool json_holds(const ClackJson *v) { return v->kind == CLACK_JSON_ARRAY || v->kind == CLACK_JSON_OBJECT; }
@@ -2734,8 +2857,86 @@ static inline ClackJson *json_child(const ClackJson *v, size_t i) {
     return v->kind == CLACK_JSON_ARRAY ? ((ClackJson **)v->u.block)[i] : ((JsonPair *)v->u.block)[i].val;
 }
 ClackString clack_json_text(const ClackJson *v) { return v && v->kind == CLACK_JSON_STR ? json_text(v) : (ClackString){NULL, 0, 0}; }
-ClackString clack_json_key(const ClackJson *v, size_t i) { return json_key_text(json_key(v, i)); }
-ClackJson *clack_json_at(const ClackJson *v, size_t i) { return json_child(v, i); }
+
+/* ---- views ---- */
+static inline void json_wait(void) {
+#ifdef CLACK_OS_WINDOWS
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
+static void json_lock(ClackJsonArena *top) {
+    for (int none = 0; !__atomic_compare_exchange_n(&top->reading, &none, -1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED); none = 0) json_wait();
+}
+static void json_unlock(ClackJsonArena *top) { __atomic_store_n(&top->reading, 0, __ATOMIC_RELEASE); }
+/* The arena that what is handed out of v belongs to. NULL: v was made one by one. */
+static inline ClackJsonArena *json_owner(const ClackJson *v) { return v->root ? (ClackJsonArena *)(uintptr_t)(const void *)(v + 1) : json_holds(v) ? json_arena(v) : NULL; }
+/* While all below v is read: some of it may be in blocks of others. One thread may be in here several times, and nobody waits in json_lock
+ * with a lock in hand. */
+static ClackJsonArena *json_enter_view(const ClackJson *v) {
+    ClackJsonArena *a = json_owner(v);
+    if (!a || !a->of || !__atomic_load_n(&a->listed, __ATOMIC_ACQUIRE)) return NULL;
+    for (int n = 0; !__atomic_compare_exchange_n(&a->top->reading, &n, n + 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);) if (n < 0) { json_wait(); n = 0; }
+    return a->top;
+}
+/* Set by the first view: a program that makes none has no code for them. */
+static ClackJsonArena *(*json_enters)(const ClackJson *);
+static inline ClackJsonArena *json_enter(const ClackJson *v) {
+    ClackJsonArena *(*enters)(const ClackJson *) = __atomic_load_n(&json_enters, __ATOMIC_ACQUIRE);
+    return CLACK_UNLIKELY(enters != NULL) ? enters(v) : NULL;
+}
+static inline void json_leave(ClackJsonArena *top) { if (top) __atomic_fetch_sub(&top->reading, 1, __ATOMIC_RELEASE); }
+/* Gives v, which belongs to the view a, a block of its own. What is in it may still have those of others. */
+static void json_fill(ClackJsonArena *a, ClackJson *v) {
+    const JsonBlock *was = json_block(v);
+    if (was->arena == a) return;
+    size_t cap = was->cap, index = v->kind == CLACK_JSON_OBJECT && cap >= 16 ? cap * 2 * sizeof(uint32_t) : 0, room = cap * sizeof *v;
+    JsonBlock *b = json_alloc(a, sizeof *b + room + index);
+    ClackJson *to = (ClackJson *)(void *)(b + 1);
+    *b = (JsonBlock){a, cap};
+    memcpy(to, was + 1, v->len * sizeof *v);
+    if (index) memcpy((char *)to + room, (const char *)(was + 1) + room, index);
+    for (size_t i = 0; i < v->len; ++i) if (json_holds(to + i) && !to[i].len) to[i].u.block = &a->none + 1;
+    __atomic_store_n(&v->u.block, (void *)to, __ATOMIC_RELEASE);
+}
+static __attribute__((noinline)) void json_fill_alone(ClackJsonArena *a, ClackJson *v) { json_lock(a->top); json_fill(a, v); json_unlock(a->top); }
+static inline void json_ready(ClackJsonArena *a, const ClackJson *v) {
+    const JsonBlock *b = __atomic_load_n(&v->u.block, __ATOMIC_ACQUIRE);
+    if (CLACK_UNLIKELY(b[-1].arena != a)) json_fill_alone(a, (ClackJson *)(uintptr_t)v);
+}
+static inline void json_look(const ClackJson *v) { if (v->root) json_ready(json_owner(v), v); }
+/* The i-th value, for the program: it may change it, or ask for what is in it. */
+static inline ClackJson *json_hand(const ClackJson *v, size_t i) {
+    ClackJson *one = json_child(v, i);
+    if (!one->alone && json_holds(one)) json_ready(json_arena(v), one);
+    return one;
+}
+static void json_fill_all(ClackJsonArena *a, ClackJson *v) {  /* at most JSON_MAX_DEPTH deep */
+    if (!json_holds(v) || !v->len) return;
+    json_fill(a, v);
+    for (size_t i = 0; i < v->len; ++i) json_fill_all(a, json_child(v, i));
+}
+static void json_unlist(ClackJsonArena *a) {
+    a->before->after = a->after;
+    if (a->after) a->after->before = a->before;
+    __atomic_store_n(&a->listed, false, __ATOMIC_RELEASE);
+}
+/* Before v changes, in any way. */
+static __attribute__((noinline)) void json_part(ClackJsonArena *a) {
+    json_lock(a->top);
+    if (a->listed) { json_fill_all(a, json_handle(a)); json_unlist(a); }
+    if (__atomic_load_n(&a->watched, __ATOMIC_RELAXED)) for (ClackJsonArena *view; (view = a->top->after);) { json_fill_all(view, json_handle(view)); json_unlist(view); }
+    json_unlock(a->top);
+}
+static inline void json_changes(const ClackJson *v) {
+    ClackJsonArena *a = json_owner(v);
+    if (!a || a->changed) return;
+    if (a->of || __atomic_load_n(&a->watched, __ATOMIC_RELAXED)) json_part(a);
+    a->changed = true;
+}
+ClackString clack_json_key(const ClackJson *v, size_t i) { json_look(v); return json_key_text(json_key(v, i)); }
+ClackJson *clack_json_at(const ClackJson *v, size_t i) { json_look(v); return json_hand(v, i); }
 
 static ClackJson *json_new(ClackJson of) {
     ClackJson *v = clack_alloc(sizeof *v);
@@ -2835,6 +3036,7 @@ static ClackJson *json_taken(ClackJson *v, ClackJson *item) {
 void clack_json_array_push(ClackJson *arr, ClackJson *item) {
     REQUIRE(arr && arr->kind == CLACK_JSON_ARRAY && arr != item, "invalid JSON array insertion");
     REQUIRE(arr->len < JSON_LONGEST, "JSON array too long");
+    json_changes(arr);
     json_spread(arr, true);
     ((ClackJson **)arr->u.block)[arr->len] = json_taken(arr, item);
     ++arr->len;
@@ -2842,6 +3044,7 @@ void clack_json_array_push(ClackJson *arr, ClackJson *item) {
 void clack_json_array_set(ClackJson *arr, size_t idx, ClackJson *item) {
     REQUIRE(arr && arr->kind == CLACK_JSON_ARRAY && arr != item, "invalid JSON array assignment");
     REQUIRE(idx < arr->len, "JSON array index out of bounds");
+    json_changes(arr);
     ClackJson *old = json_child(arr, idx);
     if (old == item) return;
     json_spread(arr, false);
@@ -2850,6 +3053,7 @@ void clack_json_array_set(ClackJson *arr, size_t idx, ClackJson *item) {
 }
 void clack_json_object_set(ClackJson *obj, ClackString key, ClackJson *val) {
     REQUIRE(obj && obj->kind == CLACK_JSON_OBJECT && obj != val, "invalid JSON object insertion");
+    json_changes(obj);
     size_t at = json_find(obj, key);
     if (at) {
         ClackJson *old = json_child(obj, at - 1);
@@ -2867,13 +3071,16 @@ void clack_json_object_set(ClackJson *obj, ClackString key, ClackJson *val) {
     ++obj->len;
 }
 ClackJson *clack_json_object_get(ClackJson *obj, ClackString key) {
+    if (!obj) return NULL;
+    json_look(obj);
     size_t at = json_find(obj, key);
-    return at ? json_child(obj, at - 1) : NULL;
+    return at ? json_hand(obj, at - 1) : NULL;
 }
-bool clack_json_object_has(ClackJson *obj, ClackString key) { return json_find(obj, key) != 0; }
+bool clack_json_object_has(ClackJson *obj, ClackString key) { if (obj) json_look(obj); return json_find(obj, key) != 0; }
 bool clack_json_object_remove(ClackJson *obj, ClackString key) {
+    if (!clack_json_object_has(obj, key)) return false;
+    json_changes(obj);
     size_t at = json_find(obj, key);
-    if (!at) return false;
     json_spread(obj, false);
     JsonPair *p = (JsonPair *)obj->u.block + (at - 1), was = *p;
     --obj->len;
@@ -2885,6 +3092,7 @@ bool clack_json_object_remove(ClackJson *obj, ClackString key) {
 }
 ClackVec clack_json_keys(const ClackJson *v) {
     ClackVec keys = clack_vec_new(sizeof(ClackString));
+    if (v) json_look(v);
     for (size_t i = 0; v && v->kind == CLACK_JSON_OBJECT && i < v->len; ++i) {
         ClackString key = json_key_text(json_key(v, i)); key = clack_str_from_len(key.data, key.len);
         clack_vec_push_raw(&keys, &key);
@@ -2893,7 +3101,7 @@ ClackVec clack_json_keys(const ClackJson *v) {
 }
 size_t clack_json_len(ClackJson *v) { return v && v->kind >= CLACK_JSON_STR ? v->len : 0; }
 ClackJson *clack_json_array_get(ClackJson *arr, size_t idx) {
-    return arr && arr->kind == CLACK_JSON_ARRAY && idx < arr->len ? json_child(arr, idx) : NULL;
+    return arr && arr->kind == CLACK_JSON_ARRAY && idx < arr->len ? clack_json_at(arr, idx) : NULL;
 }
 
 /* What is alone below v, which lies in an arena. Recurses only within one parsed (depth-bounded) arena: what is alone is queued, so that
@@ -2909,12 +3117,16 @@ static void json_collect(const ClackJson *v, ClackVec *stack) {
 void clack_json_free(ClackJson *v) {
     ClackVec stack = clack_vec_new(sizeof v);
     while (v) {
+        bool alone = v->alone && !v->root;
         if (v->kind == CLACK_JSON_STR) { if (v->loose) free((void *)(uintptr_t)v->u.text); }
-        else if (json_holds(v) && v->u.block) {
-            ClackJsonArena *a = json_arena(v);
+        else if (json_holds(v) && (v->root || v->u.block)) {
+            ClackJsonArena *a = json_owner(v);
             if (a) {
                 if (a->mixed) json_collect(v, &stack);
-                if (v->root) json_arena_free(a);  /* a value taken out of an arena leaves its place there */
+                if (v->root) {  /* a value taken out of an arena leaves its place there */
+                    if (a->of && __atomic_load_n(&a->listed, __ATOMIC_ACQUIRE)) { json_lock(a->top); if (a->listed) json_unlist(a); json_unlock(a->top); }
+                    json_arena_free(a);
+                }
             } else {
                 for (size_t i = 0; i < v->len; ++i) {
                     ClackJson *child = json_child(v, i);
@@ -2924,7 +3136,7 @@ void clack_json_free(ClackJson *v) {
                 free(json_block(v));
             }
         }
-        if (v->alone) free(v);
+        if (alone) free(v);
         if (!clack_vec_pop_raw(&stack, &v)) break;
     }
     if (stack.data) clack_vec_drop(&stack);
@@ -2939,9 +3151,11 @@ static void json_clone_to(JsonClone *c, const ClackJson *v, ClackJson *out, uint
     if (v->kind == CLACK_JSON_STR) out->u.text = json_copy(a, v->u.text, v->len);
     if (!json_holds(v)) return;
     if (!v->len) { out->u.block = &a->none + 1; return; }
+    ClackJsonArena *top = v->root ? json_enter(v) : NULL;
     size_t n = v->len;
     bool object = v->kind == CLACK_JSON_OBJECT, wide = object && (n > JSON_NAMES || a->named > JSON_NAMES - n);
     ClackJson *to = wide ? json_alloc(a, size_mul(n, sizeof *v)) : NULL;
+    a->changed |= wide;
     json_block_new(a, out, n, !wide);
     if (!wide) to = out->u.block;
     for (size_t i = 0; i < n; ++i) {  /* all names first: what is in the values has names, too */
@@ -2955,19 +3169,54 @@ static void json_clone_to(JsonClone *c, const ClackJson *v, ClackJson *out, uint
     }
     for (size_t i = 0; i < n; ++i) json_clone_to(c, json_child(v, i), to + i, to[i].name, depth + 1);
     if (object) json_reindex(out);
+    json_leave(top);
 }
 static ClackJson *json_clone_leaf(const ClackJson *v) {
     if (v->kind == CLACK_JSON_STR) return clack_json_str(json_text(v));  /* not `plain`: what is, ends in room to spare */
     return json_new((ClackJson){.kind = v->kind, .u = json_holds(v) ? (ClackJsonData){0} : v->u});
 }
+/* A small part is copied and does not keep alive what is around it: what it takes up is at most a sixteenth of what a view would hold. */
+static bool json_within(const ClackJson *v, size_t *values, size_t *bytes) {
+    for (size_t i = 0; i < v->len; ++i) {
+        const ClackJson *one = json_child(v, i);
+        if (!*values || (one->kind == CLACK_JSON_STR && one->len > *bytes)) return false;
+        --*values;
+        if (one->kind == CLACK_JSON_STR) *bytes -= one->len;
+        else if (json_holds(one) && !json_within(one, values, bytes)) return false;
+    }
+    return true;
+}
+static bool json_small(const ClackJsonArena *a, const ClackJson *v) {
+    size_t all = a->of ? a->shown : a->size, values = 32 + all / 4096, bytes = all < 8192 ? 512 : all / 16;
+    return json_within(v, &values, &bytes);
+}
+enum { JSON_MAX_VIEWS = 32 };  /* of each other */
+static ClackJson *json_view(ClackJsonArena *a, const ClackJson *v, ClackJsonArena *mine) {
+    ClackJsonArena *top = a->top;
+    __atomic_store_n(&json_enters, json_enter_view, __ATOMIC_RELEASE);
+    json_lock(top);  /* until then v may have got a block of its own */
+    ClackJsonArena *of = json_block(v)->arena;
+    __atomic_fetch_add(&of->refs, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&of->watched, true, __ATOMIC_RELAXED);
+    mine->of = of; mine->top = top; mine->depth = of->depth + 1; mine->names = top->names; mine->shown = a->of ? a->shown : a->size;
+    mine->before = top; mine->after = top->after; mine->listed = true;
+    if (top->after) top->after->before = mine;
+    top->after = mine;
+    ClackJson *out = json_root(mine, (ClackJson){.kind = v->kind, .flat = 1, .len = v->len, .u.block = v->u.block});
+    json_unlock(top);
+    return out;
+}
 ClackJson *clack_json_clone(const ClackJson *v) {
     if (!v) return NULL;
     if (!json_holds(v) || !v->len) return json_clone_leaf(v);
+    ClackJsonArena *a = json_owner(v), *top = json_enter(v);
+    bool view = a && !a->changed && a->depth < JSON_MAX_VIEWS && !json_small(a, v);
+    if (view) { json_leave(top); return json_view(a, v, json_arena_new(512)); }
     ClackJson out;
     JsonClone c = {.arena = json_arena_new(v->len < 8 ? 512 : JSON_SLAB_SIZE)};
     json_clone_to(&c, v, &out, 0, 0);
-    out.root = 1;
-    return json_new(out);
+    json_leave(top);
+    return json_root(c.arena, out);
 }
 
 static bool json_nodes_equal(const ClackJson *a, const ClackJson *b, unsigned depth) {
@@ -2990,11 +3239,16 @@ static bool json_nodes_equal(const ClackJson *a, const ClackJson *b, unsigned de
     case CLACK_JSON_ARRAY:
     case CLACK_JSON_OBJECT:
         if (a->len != b->len) return false;
-        for (size_t i = 0; i < a->len; ++i) {
+        if (!a->len) return true;
+        ClackJsonArena *in = !depth || a->root ? json_enter(a) : NULL, *other = !depth || b->root ? json_enter(b) : NULL;
+        bool same = a->u.block == b->u.block;
+        for (size_t i = 0; !same && i < a->len; ++i) {
             size_t at = a->kind == CLACK_JSON_ARRAY ? i + 1 : json_find(b, json_key_text(json_key(a, i)));
-            if (!at || !json_nodes_equal(json_child(a, i), json_child(b, at - 1), depth + 1)) return false;
+            if (!at || !json_nodes_equal(json_child(a, i), json_child(b, at - 1), depth + 1)) break;
+            same = i + 1 == a->len;
         }
-        return true;
+        json_leave(other); json_leave(in);
+        return same;
     }
     return false;
 }
@@ -3265,6 +3519,7 @@ static __attribute__((noinline)) void json_close_object(JsonParser *p, ClackJson
     const ClackJson *at = (const ClackJson *)(const void *)(p->stack + from);
     p->top = from; p->wide_n = names;
     ClackJson *values = wide ? json_alloc(a, size_mul(n, sizeof *v)) : NULL;
+    a->changed |= wide != 0;
     json_block_new(a, v, n, !wide);
     if (json_index(v)) memset(json_index(v), 0, json_cap(v) * 2 * sizeof(uint32_t));
     for (size_t i = 0; i < n; ++i, ++at) {
@@ -3365,7 +3620,7 @@ ClackJson *clack_json_parse(ClackString input, ClackString *err_out) {
     if (at && (at = json_skip(at, end)) != end) at = json_bad(&p, at, "trailing data");
     bool ok = at != NULL;
     free(p.stack); free(p.wide);
-    if (ok && json_holds(&v) && v.len) { v.root = 1; return json_new(v); }
+    if (ok && json_holds(&v) && v.len) return json_root(p.arena, v);
     if (ok) r = json_clone_leaf(&v);  /* it is all there is: no arena for it */
     json_arena_free(p.arena);
     if (!ok && err_out) *err_out = clack_str_fmt("JSON error at byte %zu: %s", p.pos, p.error);
@@ -3522,6 +3777,7 @@ static inline __attribute__((always_inline)) char *json_write(JsonOutput *out, c
 static inline __attribute__((always_inline)) char *json_write_all(JsonOutput *out, char *to, const ClackJson *v, JsonStyle style, unsigned depth) {
     REQUIRE(depth <= JSON_MAX_DEPTH, "JSON nesting too deep");
     bool object = v->kind == CLACK_JSON_OBJECT;
+    ClackJsonArena *top = v->root ? json_enter(v) : NULL;
     size_t len = v->len;
     JsonShown local[16], *order = NULL;
     if (object && style == JSON_CANONICAL && len > 1) {
@@ -3561,6 +3817,7 @@ static inline __attribute__((always_inline)) char *json_write_all(JsonOutput *ou
     if (len && style == JSON_PRETTY) to = json_indent(out, to, depth);
     *to++ = object ? '}' : ']';
     if (order && order != local) free(order);
+    json_leave(top);
     return to;
 }
 static char *json_write_compact(JsonOutput *out, char *to, const ClackJson *v, unsigned depth) { return json_write_all(out, to, v, JSON_COMPACT, depth); }
@@ -3576,10 +3833,12 @@ static size_t json_guess(const ClackJson *v) {
 /* In each of the three of its own, so that a program has only the writer it uses. */
 static inline __attribute__((always_inline)) ClackString json_output(const ClackJson *v, JsonStyle style) {
     JsonOutput out;
+    ClackJsonArena *top = v && json_holds(v) ? json_enter(v) : NULL;
     size_t guess = json_guess(v);
     out.data = out.local;
     out.end = out.local + sizeof out.local - JSON_SPARE;
     char *to = json_room(&out, json_write(&out, guess ? json_more(&out, out.local, guess) : out.local, v, style, 0), 0);
+    json_leave(top);
     size_t len = (size_t)(to - out.data);
     if (guess && len < guess / 2) { out.data = clack_realloc(out.data, len + JSON_SPARE); out.end = out.data + len; to = out.data + len; }
     if (out.data == out.local) return clack_str_from_len(out.data, len);
@@ -3596,77 +3855,114 @@ ClackString clack_json_stringify_canonical(const ClackJson *v) { return json_out
  * One value after the other, straight from and to the types of the program. Numbers, layout, messages and positions are those of
  * serde_json, so that a program that moves from Rust writes the same bytes and says the same things. */
 #define JSON_DEPTH 128
-void clack_jw_open(ClackJsonOut *o, char c) {
-    clack_jw_raw(o, &c, 1);
-    ++o->depth;
-    o->fresh = true;
+void clack_jw_more(ClackJsonOut *o, size_t n) {
+    size_t len = clack_jw_len(o), had = o->data ? (size_t)(o->end - o->data) + CLACK_JSON_BEHIND : 0;
+    size_t all = size_add(size_add(len, n), CLACK_JSON_BEHIND), twice = had ? size_mul(had, 2) : 256;
+    if (all < twice) all = twice;
+    o->data = o->data ? clack_realloc(o->data, all) : clack_alloc(all);
+    o->to = o->data + len;
+    o->end = o->data + all - CLACK_JSON_BEHIND;
 }
-static void jw_line(ClackJsonOut *o) {
-    clack_jw_raw(o, "\n", 1);
-    for (unsigned i = 0; i < o->depth; ++i) clack_jw_raw(o, "  ", 2);
-}
-void clack_jw_raw(ClackJsonOut *o, const char *s, size_t n) {
-    if (n > o->cap - o->len || !o->data) {
-        size_t cap = size_add(size_add(o->len, n), 1), twice = o->cap < 64 ? 128 : size_mul(o->cap, 2);
-        if (cap < twice) cap = twice;
-        o->data = o->data ? clack_realloc(o->data, size_add(cap, 1)) : clack_alloc(size_add(cap, 1));
-        o->cap = cap;
+/* What is written on several lines: a comma before the next value, the end of a list or an object, or a name as clack_jw_name has it. */
+void clack_jw_lines(ClackJsonOut *o, const char *s, size_t n) {
+    char c = *s;
+    bool close = c == '}' || c == ']';
+    if (c == '{') clack_jw_open(o, c);
+    if (close) --o->depth;
+    if (c == ',' && !o->fresh) clack_jw_raw(o, ",", 1);
+    if (!close || !o->fresh) {
+        size_t wide = size_mul(o->depth, 2);
+        char *to = clack_jw_room(o, size_add(wide, 1));
+        *to = '\n'; memset(to + 1, ' ', wide);
+        o->to = to + 1 + wide;
     }
-    if (n) memcpy(o->data + o->len, s, n);
-    o->len += n;
-}
-void clack_jw_item(ClackJsonOut *o) {
-    if (!o->fresh) clack_jw_raw(o, ",", 1);
-    if (o->pretty) jw_line(o);
     o->fresh = false;
+    if (close) clack_jw_raw(o, s, 1);
+    else if (n > 1) { clack_jw_raw(o, s + 1, n - 1); clack_jw_raw(o, " ", 1); }
 }
 void clack_jw_key(ClackJsonOut *o, ClackString key) {
     clack_jw_item(o);
     clack_jw_str(o, key);
     clack_jw_raw(o, ": ", o->pretty ? 2 : 1);
 }
-void clack_jw_close(ClackJsonOut *o, char c) {
-    --o->depth;
-    if (o->pretty && !o->fresh) jw_line(o);
-    clack_jw_raw(o, &c, 1);
-    o->fresh = false;
+/* Which of these bytes a JSON text has to escape: the top bit of each. Only the lowest is certain: a borrow marks what is above it. */
+static inline uint64_t jw_escaped(uint64_t x) {
+    const uint64_t each = UINT64_C(0x0101010101010101);
+    uint64_t quote = x ^ each * '"', slash = x ^ each * '\\';
+    return (((x - each * 32) & ~x) | ((quote - each) & ~quote) | ((slash - each) & ~slash)) & each << 7;
+}
+/* Copies to `to` what needs no escape, at most up to `end`, and gives back how much that was. Up to 16 bytes more are written. */
+static inline size_t jw_plain(char *to, const char *from, const char *end) {
+    const char *at = from;
+#if defined(CLACK_NEON) && !defined(__AARCH64EB__)
+    for (; end - at >= 16; at += 16, to += 16) {
+        uint8x16_t v = vld1q_u8((const uint8_t *)at);
+        vst1q_u8((uint8_t *)to, v);
+        uint8x16_t stop = vorrq_u8(vcltq_u8(v, vdupq_n_u8(32)), vorrq_u8(vceqq_u8(v, vdupq_n_u8('"')), vceqq_u8(v, vdupq_n_u8('\\'))));
+        uint64_t found = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(stop), 4)), 0);
+        if (found) return (size_t)(at - from) + (size_t)__builtin_ctzll(found) / 4;
+    }
+#elif defined(__SSE2__)
+    for (; end - at >= 16; at += 16, to += 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)at);
+        _mm_storeu_si128((__m128i *)(void *)to, v);
+        __m128i stop = _mm_or_si128(_mm_cmpeq_epi8(_mm_min_epu8(v, _mm_set1_epi8(31)), v), _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('"')), _mm_cmpeq_epi8(v, _mm_set1_epi8('\\'))));
+        int found = _mm_movemask_epi8(stop);
+        if (found) return (size_t)(at - from) + (size_t)__builtin_ctz((unsigned)found);
+    }
+#endif
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    for (; end - at >= 8; at += 8, to += 8) {
+        uint64_t x;
+        memcpy(&x, at, 8); memcpy(to, &x, 8);
+        uint64_t found = jw_escaped(x);
+        if (found) return (size_t)(at - from) + (size_t)__builtin_ctzll(found) / 8;
+    }
+    size_t n = (size_t)(end - at);
+    if (n) {
+        uint64_t x;
+        if (n >= 4) { uint32_t a, b; memcpy(&a, at, 4); memcpy(&b, at + n - 4, 4); x = a | (uint64_t)b << 8 * (n - 4); }
+        else x = (unsigned char)at[0] | (uint64_t)(unsigned char)at[n / 2] << 8 * (n / 2) | (uint64_t)(unsigned char)at[n - 1] << 8 * (n - 1);
+        memcpy(to, &x, 8);
+        uint64_t found = jw_escaped(x) & ((UINT64_C(1) << 8 * n) - 1);
+        at += found ? (size_t)__builtin_ctzll(found) / 8 : n;
+    }
+#else
+    while (at < end && (unsigned char)*at >= 32 && *at != '"' && *at != '\\') *to++ = *at++;
+#endif
+    return (size_t)(at - from);
 }
 void clack_jw_str(ClackJsonOut *o, ClackString s) {
-    clack_jw_raw(o, "\"", 1);
-    size_t start = 0;
-    for (size_t i = 0; i < s.len; ++i) {
-        unsigned char c = (unsigned char)s.data[i];
-        if (c >= 32 && c != '"' && c != '\\') continue;
-        clack_jw_raw(o, s.data + start, i - start);
-        start = i + 1;
-        char esc[6] = {'\\', 0, '0', '0', 0, 0};
-        size_t n = 2;
+    const char *at = s.data, *end = s.len ? at + s.len : at;
+    char *to = clack_jw_room(o, size_add(s.len, 2));
+    *to++ = '"';
+    while (at < end) {
+        size_t n = jw_plain(to, at, end);
+        at += n; to += n;
+        if (at == end) break;
+        o->to = to;
+        to = clack_jw_room(o, (size_t)(end - at) + 7);
+        unsigned char c = (unsigned char)*at++;
+        *to++ = '\\';
         switch (c) {
-        case '"': case '\\': esc[1] = (char)c; break;
-        case '\b': esc[1] = 'b'; break;
-        case '\f': esc[1] = 'f'; break;
-        case '\n': esc[1] = 'n'; break;
-        case '\r': esc[1] = 'r'; break;
-        case '\t': esc[1] = 't'; break;
-        default: esc[1] = 'u'; memcpy(esc + 4, HEX2 + 2 * c, 2); n = 6;
+        case '"': case '\\': *to++ = (char)c; break;
+        case '\b': *to++ = 'b'; break;
+        case '\f': *to++ = 'f'; break;
+        case '\n': *to++ = 'n'; break;
+        case '\r': *to++ = 'r'; break;
+        case '\t': *to++ = 't'; break;
+        default: memcpy(to, "u00", 3); memcpy(to + 3, HEX2 + 2 * c, 2); to += 5;
         }
-        clack_jw_raw(o, esc, n);
     }
-    clack_jw_raw(o, s.data + start, s.len - start);
-    clack_jw_raw(o, "\"", 1);
+    *to++ = '"';
+    o->to = to;
 }
 void clack_jw_char(ClackJsonOut *o, uint32_t c) {
     char buf[8];
     clack_jw_str(o, (ClackString){buf, utf8_write(buf, c), 0});
 }
-void clack_jw_i64(ClackJsonOut *o, int64_t v) {
-    char buf[DIGITS_ROOM];
-    clack_jw_raw(o, buf, decimal_i64(buf, v));
-}
-void clack_jw_u64(ClackJsonOut *o, uint64_t v) {
-    char buf[DIGITS_ROOM];
-    clack_jw_raw(o, buf, decimal_u64(buf, v));
-}
+void clack_jw_i64(ClackJsonOut *o, int64_t v) { o->to += decimal_i64(clack_jw_room(o, DIGITS_ROOM), v); }
+void clack_jw_u64(ClackJsonOut *o, uint64_t v) { o->to += decimal_u64(clack_jw_room(o, DIGITS_ROOM), v); }
 void clack_jw_wide(ClackJsonOut *o, clack_u128 v, bool with_sign) {
     bool fits = with_sign ? (clack_i128)v >= INT64_MIN && (clack_i128)v <= (clack_i128)UINT64_MAX : v <= UINT64_MAX;
     if (o->wide && !fits) {  /* a Value has only what 64 bits hold */
@@ -3680,7 +3976,7 @@ void clack_jw_wide(ClackJsonOut *o, clack_u128 v, bool with_sign) {
 }
 /* `n` digits, the first of them times ten to the power `exp`, as serde_json lays a float out: 1.0, 0.00001, 1e-6, 1.5e+16. */
 static void jw_digits(ClackJsonOut *o, bool minus, const char *digits, int n, int exp, int least, int widest) {
-    char buf[64];
+    char *buf = clack_jw_room(o, 64);
     size_t len = 0;
     if (minus) buf[len++] = '-';
     if (exp >= least && exp < widest) {
@@ -3692,9 +3988,10 @@ static void jw_digits(ClackJsonOut *o, bool minus, const char *digits, int n, in
     } else {
         buf[len++] = digits[0];
         if (n > 1) { buf[len++] = '.'; memcpy(buf + len, digits + 1, (size_t)n - 1); len += (size_t)n - 1; }
-        len += (size_t)snprintf(buf + len, sizeof buf - len, "e%+d", exp);
+        buf[len++] = 'e'; buf[len++] = exp < 0 ? '-' : '+';
+        len += decimal_u64(buf + len, (uint64_t)(exp < 0 ? -exp : exp));
     }
-    clack_jw_raw(o, buf, len);
+    o->to += len;
 }
 void clack_jw_f64(ClackJsonOut *o, double v) {
     char digits[32];
@@ -3711,8 +4008,8 @@ void clack_jw_f32(ClackJsonOut *o, float v) {
 }
 ClackString clack_jw_done(ClackJsonOut *o) {
     if (!o->data) return clack_str_new();
-    o->data[o->len] = 0;
-    return (ClackString){o->data, o->len, o->cap};
+    *o->to = 0;
+    return (ClackString){o->data, clack_jw_len(o), (size_t)(o->end - o->data)};
 }
 static int jw_entry_order(const void *a, const void *b) {
     return clack_str_cmp((*(ClackMapEntry *const *)a)->key, (*(ClackMapEntry *const *)b)->key);
@@ -3783,6 +4080,7 @@ ClackString clack_json_step(ClackString *path, size_t *at) {
 /* ---- reading ---- */
 static inline char jr_at(const ClackJsonIn *in) { return in->pos < in->n ? in->s[in->pos] : 0; }
 static inline char jr_peek(ClackJsonIn *in) {
+    if (CLACK_LIKELY(in->pos < in->n && (unsigned char)in->s[in->pos] > ' ')) return in->s[in->pos];
     while (in->pos < in->n) {
         char c = in->s[in->pos];
         if (c != ' ' && c != '\n' && c != '\t' && c != '\r') return c;
@@ -3811,6 +4109,20 @@ static bool jr_eof(ClackJsonIn *in, const char *msg) { return jr_syntax(in, in->
 
 /* Past the bytes of a string that stand for themselves: up to a quote, a backslash, a control character, what is not ASCII, or the end. */
 static inline size_t jr_plain(const char *s, size_t at, size_t n) {
+#if defined(CLACK_NEON) && !defined(__AARCH64EB__)
+    for (; n - at >= 16; at += 16) {
+        uint8x16_t v = vld1q_u8((const uint8_t *)s + at);
+        uint8x16_t stop = vorrq_u8(vcgeq_u8(vsubq_u8(v, vdupq_n_u8(32)), vdupq_n_u8(96)), vorrq_u8(vceqq_u8(v, vdupq_n_u8('"')), vceqq_u8(v, vdupq_n_u8('\\'))));
+        uint64_t found = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(stop), 4)), 0);
+        if (found) return at + (size_t)__builtin_ctzll(found) / 4;
+    }
+#elif defined(__SSE2__)
+    for (; n - at >= 16; at += 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(s + at));  /* what is not ASCII is below 0 here */
+        int found = _mm_movemask_epi8(_mm_or_si128(_mm_cmplt_epi8(v, _mm_set1_epi8(32)), _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('"')), _mm_cmpeq_epi8(v, _mm_set1_epi8('\\')))));
+        if (found) return at + (size_t)__builtin_ctz((unsigned)found);
+    }
+#endif
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     const uint64_t each = UINT64_C(0x0101010101010101), top = each << 7;
     for (; n - at >= 8; at += 8) {
@@ -3913,22 +4225,29 @@ static char jr_number(ClackJsonIn *in, uint64_t *u, double *f) {
         }
     }
     bool whole = true;
+    size_t digits = in->pos - start - minus;  /* of v, which holds up to 19 */
+    int64_t power = 0;
     if (jr_at(in) == '.') {
         whole = false; ++in->pos;
         if (in->pos >= in->n) { jr_eof(in, "EOF while parsing a value"); return 0; }
         if (!digit(jr_at(in))) { jr_syntax(in, in->pos + 1, "invalid number"); return 0; }
-        while (digit(jr_at(in))) ++in->pos;
+        size_t from = in->pos;
+        for (; digit(jr_at(in)); ++in->pos) v = v * 10 + (unsigned)(jr_at(in) - '0');
+        digits += in->pos - from; power = -(int64_t)(in->pos - from);
     }
     if (jr_at(in) == 'e' || jr_at(in) == 'E') {
         whole = false; ++in->pos;
-        if (jr_at(in) == '+' || jr_at(in) == '-') ++in->pos;
+        bool less = jr_at(in) == '-';
+        if (jr_at(in) == '+' || less) ++in->pos;
         if (in->pos >= in->n) { jr_eof(in, "EOF while parsing a value"); return 0; }
         if (!digit(jr_at(in))) { jr_syntax(in, in->pos + 1, "invalid number"); return 0; }
-        while (digit(jr_at(in))) ++in->pos;
+        int64_t e = 0;
+        for (; digit(jr_at(in)); ++in->pos) if (e < 100000) e = e * 10 + (jr_at(in) - '0');
+        power += less ? -e : e;
     }
     if (whole && !large && !minus) { *u = v; return 'u'; }
     if (whole && !large && v && v <= (uint64_t)1 << 63) { *u = (uint64_t)0 - v; return 'i'; }
-    decimal_slow(in->s + start + minus, in->s + in->pos, f, NULL);
+    if (digits <= 19) *f = decimal_f64_near(v, power); else decimal_slow(in->s + start + minus, in->s + in->pos, f, NULL);
     if (minus) *f = -*f;
     if (!isfinite(*f)) {
         /* serde_json stops at the digit with which the exponent no longer fits in 32 bits */
@@ -3992,9 +4311,37 @@ static bool jr_out_of(ClackJsonIn *in, char k, uint64_t u, const char *type) {
     return clack_jr_error(in, k == 'i' ? clack_str_fmt("invalid value: integer `%" PRId64 "`, expected %s", (int64_t)u, type)
                                       : clack_str_fmt("invalid value: integer `%" PRIu64 "`, expected %s", u, type));
 }
+/* A whole number of up to 18 digits that ends before the text does, and with no more to it. */
+static inline bool jr_short(ClackJsonIn *in, bool minus, uint64_t *out) {
+    const char *from = in->s + in->pos + minus, *at = from, *end = in->s + in->n;
+    uint64_t v = 0;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (end - at > 8) {
+        uint64_t x;
+        memcpy(&x, at, 8);
+        x -= UINT64_C(0x3030303030303030);
+        if (!((x | (x + UINT64_C(0x7676767676767676))) & UINT64_C(0x8080808080808080))) {  /* eight digits in one step */
+            x = x * 10 + (x >> 8);
+            v = (((x & UINT64_C(0x000000ff000000ff)) * UINT64_C(0x000f424000000064)) + ((x >> 16 & UINT64_C(0x000000ff000000ff)) * UINT64_C(0x0000271000000001))) >> 32;
+            at += 8;
+        }
+    }
+#endif
+    while (at < end && at - from < 18 && digit(*at)) v = v * 10 + (unsigned)(*at++ - '0');
+    if (at == end || at == from || digit(*at) || *at == '.' || (*at | 32) == 'e' || (*from == '0' && at - from > 1)) return false;
+    *out = v;
+    in->pos = (size_t)(at - in->s);
+    return true;
+}
 bool clack_jr_i64(ClackJsonIn *in, int64_t *out, int64_t low, int64_t high, const char *type) {
     char c = jr_peek(in);
     size_t start = in->pos;
+    uint64_t some;
+    if ((c == '-' || digit(c)) && jr_short(in, c == '-', &some)) {
+        int64_t v = c == '-' ? -(int64_t)some : (int64_t)some;
+        if (CLACK_LIKELY(v >= low && v <= high && (v || c != '-'))) { *out = v; return true; }
+        in->pos = start;
+    }
     if (c != '-' && !digit(c)) return clack_jr_unexpected(in, type);
     uint64_t u = 0; double f = 0;
     char k = jr_number(in, &u, &f);
@@ -4007,6 +4354,8 @@ bool clack_jr_i64(ClackJsonIn *in, int64_t *out, int64_t low, int64_t high, cons
 bool clack_jr_u64(ClackJsonIn *in, uint64_t *out, uint64_t high, const char *type) {
     char c = jr_peek(in);
     size_t start = in->pos;
+    uint64_t some;
+    if (digit(c) && jr_short(in, false, &some)) { if (CLACK_LIKELY(some <= high)) { *out = some; return true; } in->pos = start; }
     if (c != '-' && !digit(c)) return clack_jr_unexpected(in, type);
     uint64_t u = 0; double f = 0;
     char k = jr_number(in, &u, &f);
@@ -4077,8 +4426,7 @@ bool clack_jr_open(ClackJsonIn *in, char c, const char *expected) {
     in->fresh = true;
     return true;
 }
-/* Whether there is one more in the list. At its end this goes past the bracket. */
-bool clack_jr_next(ClackJsonIn *in) {
+bool clack_jr_more(ClackJsonIn *in) {
     char c = jr_peek(in);
     bool fresh = in->fresh;
     in->fresh = false;
@@ -4216,7 +4564,7 @@ bool clack_jr_tagged(ClackJsonIn *in, ClackString object, const char *tag, const
 }
 /* Takes some keys out of an object. */
 void clack_jr_without(ClackJsonOut *object, const ClackString *keys, int count) {
-    ClackJsonIn part = clack_jr_part((ClackString){object->data, object->len, 0});
+    ClackJsonIn part = clack_jr_part((ClackString){object->data, clack_jw_len(object), 0});
     ClackJsonOut left = {0};
     ClackString key, raw;
     clack_jw_open(&left, '{');
@@ -4234,7 +4582,7 @@ void clack_jr_without(ClackJsonOut *object, const ClackString *keys, int count) 
 }
 /* Puts the entries of the object that `from` holds into the one that is being written. */
 void clack_jw_spliced(ClackJsonOut *o, ClackJsonOut *from) {
-    size_t end = from->len;
+    size_t end = clack_jw_len(from);
     if (end > 2 && from->data[0] == '{') {
         --end;
         while (o->pretty && end > 1 && (from->data[end - 1] == ' ' || from->data[end - 1] == '\n')) --end;
@@ -4661,14 +5009,30 @@ static int next_typed(void) {
     at = 0; n = win_read_console(win_handle(0), typed, sizeof typed);
     return n > 0 ? (uint8_t)typed[at++] : EOF;
 }
-#else
+#define lock_typed() ((void)0)
+#define unlock_typed() ((void)0)
+#elif defined(__wasm__)
 #define next_typed() fgetc(stdin)
+#define lock_typed() ((void)0)
+#define unlock_typed() ((void)0)
+#else  /* one lock for a line, not one for each of its bytes */
+#define next_typed() getc_unlocked(stdin)
+#define lock_typed() flockfile(stdin)
+#define unlock_typed() funlockfile(stdin)
 #endif
 bool clack_io_read_line(ClackString *out) {
     if (!out) return false;
     *out = (ClackString){0};
     int c;
-    while ((c = next_typed()) != EOF && c != '\n') clack_str_push_char(out, (char)c);
+    char some[1024];
+    size_t n = 0;
+    lock_typed();
+    while ((c = next_typed()) != EOF && c != '\n') {
+        some[n++] = (char)c;
+        if (n == sizeof some) { clack_str_push_len(out, some, n); n = 0; }
+    }
+    unlock_typed();
+    if (n) clack_str_push_len(out, some, n);
     if (c == EOF) return out->len != 0;
     if (!out->len) *out = clack_str_new();
     else if (out->data[out->len - 1] == '\r') out->data[--out->len] = 0;
@@ -5093,6 +5457,155 @@ ClackVec clack_fs_read_dir(ClackString path, bool *ok_out) {
     if (names.len > 1) qsort(names.data, names.len, names.elem_size, str_compare);
     if (ok_out) *ok_out = ok;
     return names;
+}
+
+/* The paths of all that is in a folder, and in the folders in it, in the order of their bytes: a folder comes before what is in it. Links are
+ * named and never followed, also where one takes the place of a folder meanwhile. */
+enum { WALK_DEPTH = 256, WALK_MOST = 1000000 };
+#if defined(CLACK_OS_WINDOWS) || defined(__wasm__)
+typedef struct { ClackString path; unsigned depth; } WalkDir;
+static bool walk_one(const WalkDir *in, ClackVec *dirs, ClackVec *out, const char **bound) {
+    bool ok;
+    ClackVec names = clack_fs_read_dir(in->path, &ok);
+    for (size_t i = 0; ok && i < names.len; ++i) {
+        ClackString path = clack_path_join(in->path, ((ClackString *)names.data)[i]);
+        bool dir = fs_kind(path, false, NULL) == FS_DIR;
+        if (out->len >= WALK_MOST) *bound = "more than 1000000 entries";
+        else if (dir && in->depth >= WALK_DEPTH) *bound = "folders more than 256 deep";
+        else if (dir) clack_vec_push_raw(dirs, &(WalkDir){clack_str_clone(path), in->depth + 1});
+        push_string(out, path);
+        ok = !*bound;
+    }
+    int saved = errno;
+    drop_strings(&names);
+    errno = saved;
+    return ok;
+}
+#else
+/* Traverse strictly relative to open parent dirfds via openat(..., O_NOFOLLOW) so a symlink swap
+ * of any ancestor directory during traversal cannot escape the tree. */
+static bool walk_posix(int fd, ClackString dir_path, unsigned depth, ClackVec *out, const char **bound, ClackString *err_path) {
+    for (;;) {
+        DIR *list = fdopendir(fd);
+        if (!list) {
+            int saved = errno;
+            close(fd);
+            *err_path = dir_path;
+            errno = saved;
+            return false;
+        }
+        int dfd = dirfd(list);
+        ClackVec subs = clack_vec_new(sizeof(ClackString));
+        bool ok = true;
+        for (struct dirent *e; ok; ) {
+            errno = 0;
+            if (!(e = readdir(list))) { ok = !errno; break; }
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            ClackString name = (ClackString){e->d_name, strlen(e->d_name), 0};
+            ClackString child_path = clack_path_join(dir_path, name);
+            bool dir = e->d_type == DT_DIR;
+            if (e->d_type == DT_UNKNOWN) {
+                struct stat st;
+                dir = fstatat(dfd, e->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode);
+            }
+            if (out->len >= WALK_MOST) *bound = "more than 1000000 entries";
+            else if (dir && depth >= WALK_DEPTH) *bound = "folders more than 256 deep";
+            else if (dir) push_string(&subs, clack_str_from_len(name.data, name.len));
+            push_string(out, child_path);
+            ok = !*bound;
+        }
+        if (!ok) {
+            int saved = errno;
+            closedir(list);
+            drop_strings(&subs);
+            *err_path = dir_path;
+            errno = saved;
+            return false;
+        }
+        if (subs.len == 0) {
+            closedir(list);
+            clack_vec_drop(&subs);
+            clack_str_drop(&dir_path);
+            return true;
+        }
+        ClackString *names = (ClackString *)subs.data;
+        for (size_t i = 0; i + 1 < subs.len; ++i) {
+            ClackString child_path = clack_path_join(dir_path, names[i]);
+            int cfd = openat(dfd, names[i].data, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (cfd < 0) {
+                int saved = errno;
+                closedir(list);
+                drop_strings(&subs);
+                clack_str_drop(&dir_path);
+                *err_path = child_path;
+                errno = saved;
+                return false;
+            }
+            if (!walk_posix(cfd, child_path, depth + 1, out, bound, err_path)) {
+                int saved = errno;
+                closedir(list);
+                drop_strings(&subs);
+                clack_str_drop(&dir_path);
+                errno = saved;
+                return false;
+            }
+        }
+        ClackString last_name = names[subs.len - 1];
+        ClackString last_path = clack_path_join(dir_path, last_name);
+        int last_fd = openat(dfd, last_name.data, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int saved = errno;
+        closedir(list);
+        drop_strings(&subs);
+        clack_str_drop(&dir_path);
+        if (last_fd < 0) {
+            *err_path = last_path;
+            errno = saved;
+            return false;
+        }
+        fd = last_fd;
+        dir_path = last_path;
+        depth += 1;
+    }
+}
+#endif
+bool clack_fs_walk(ClackString path, ClackVec *out, ClackString *err_out) {
+    *out = clack_vec_new(sizeof(ClackString));
+    if (!path_ok(path)) return fs_error(err_out, "walk directory", path);
+#if defined(CLACK_OS_WINDOWS) || defined(__wasm__)
+    ClackVec dirs = clack_vec_new(sizeof(WalkDir));
+    WalkDir at = {clack_str_clone(path), 0};
+    bool ok;
+    const char *bound = NULL;
+    do {
+        ok = walk_one(&at, &dirs, out, &bound);
+        if (bound) { if (err_out) *err_out = clack_str_fmt("walk directory '%s': %s", at.path.len > 4096 ? "" : at.path.data, bound); }
+        else if (!ok) fs_error(err_out, "walk directory", at.path);
+        clack_str_drop(&at.path);
+    } while (ok && clack_vec_pop_raw(&dirs, &at));
+    while (clack_vec_pop_raw(&dirs, &at)) clack_str_drop(&at.path);
+    clack_vec_drop(&dirs);
+    if (!ok) drop_strings(out);
+    else if (out->len > 1) qsort(out->data, out->len, out->elem_size, str_compare);
+    return ok;
+#else
+    ClackCStr cs;
+    if (!clack_cstr_open(&cs, path)) { errno = EINVAL; return fs_error(err_out, "walk directory", path); }
+    int fd = open(cs.p, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    clack_cstr_close(&cs);
+    if (fd < 0) return fs_error(err_out, "walk directory", path);
+    const char *bound = NULL;
+    ClackString err_path = {0};
+    bool ok = walk_posix(fd, clack_str_clone(path), 0, out, &bound, &err_path);
+    if (!ok) {
+        if (bound) { if (err_out) *err_out = clack_str_fmt("walk directory '%s': %s", err_path.len > 4096 ? "" : err_path.data, bound); }
+        else fs_error(err_out, "walk directory", err_path);
+        clack_str_drop(&err_path);
+        drop_strings(out);
+        return false;
+    }
+    if (out->len > 1) qsort(out->data, out->len, out->elem_size, str_compare);
+    return true;
+#endif
 }
 
 #ifndef CLACK_OS_WINDOWS
@@ -5674,6 +6187,17 @@ ClackCmdOutput clack_proc_run_timeout_stdin(ClackString program, ClackVec args, 
     return r;
 }
 
+/* The same shell, but with what the command writes: each of its two outputs is a text. */
+ClackCmdOutput clack_proc_sh(ClackString cmd) {
+#ifdef CLACK_OS_WINDOWS
+    ClackString argv[] = {cmd}, shell = CLACK_STR(CLACK_WIN_SHELL, sizeof CLACK_WIN_SHELL - 1);
+#else
+    ClackString argv[] = {CLACK_STR("-c", 2), cmd}, shell = CLACK_STR("/bin/sh", 7);
+#endif
+    size_t n = sizeof argv / sizeof *argv;
+    return clack_proc_run(shell, (ClackVec){(uint8_t *)argv, n, n, sizeof *argv}, CLACK_STR("", 0));
+}
+
 int64_t clack_proc_shell(ClackString cmd) {
     if (!os_string(cmd)) return -1;
 #ifdef CLACK_OS_WINDOWS
@@ -5777,32 +6301,45 @@ void clack_time_sleep_ms(int64_t ms) {
 
 double clack_math_clamp(double x, double lo, double hi) { return x < lo ? lo : x > hi ? hi : x; }
 
-/* Regular expressions: Thompson NFA compiled in reverse. Walking the text
- * backwards computes the longest match at every start in one pass, even for
- * global replacement. Earlier threads have larger end offsets, so visiting
- * each state once per position preserves the longest result. No backtracking.
- * Time O(pattern * text), space O(pattern) plus one offset per byte for replace.
+/* Regular expressions. A pattern becomes a Thompson NFA, and the NFA a DFA whose states are made when a text first needs them. Nothing
+ * goes back, so the time grows with the length of the text and never faster:
+ *  - is_match walks the text once.
+ *  - Where a match begins and ends is tried from each place where one may begin. As soon as that reads more than a few times the text,
+ *    the same pattern compiled in reverse marks every place where a match begins, in one walk from the end (RX_MARKED); and where even
+ *    the longest match from each of those reads too much, the NFA itself finds all of the ends in one such walk (RX_ENDS).
+ *  - captures runs a PikeVM over the one match that was found.
+ * A match is the leftmost one, and of those the longest. Inside of it the groups go to the first way that fits, as `*` takes what it can.
+ * What was compiled is kept for the next call by each thread: at most RX_KEPT patterns and RX_KEPT_BYTES, the oldest goes first.
  */
 #define RX_PATTERN_LIMIT 16384u
 #define RX_DEPTH_LIMIT 128u
 #define RX_REPEAT_LIMIT 1000u
 #define RX_STATE_LIMIT 200000u
 #define RX_RANGE_LIMIT 800000u /* a repeated class holds its ranges once per copy */
+#define RX_KEPT 32
+#define RX_KEPT_BYTES ((size_t)4 << 20)
+#define RX_CLASS_LIMIT 1024u /* more kinds of characters than this: the NFA is used as it is */
+#define RX_NONE UINT32_MAX
 
-typedef enum { RX_JUMP, RX_SPLIT, RX_BEGIN, RX_END, RX_CLASS, RX_ANY, RX_ACCEPT } RxOp;
+typedef enum { RX_JUMP, RX_SPLIT, RX_BEGIN, RX_END, RX_SAVE, RX_CLASS, RX_ANY, RX_ACCEPT } RxOp;
 typedef struct { uint32_t lo, hi; } RxRange;
 typedef struct {
-    RxOp op;
-    size_t next, alt;
-    size_t first, count;
+    uint8_t op;
     bool negate;
+    uint32_t next, alt;
+    uint32_t first, count; /* the ranges of a class; the slot of a save */
 } RxState;
-typedef struct { size_t start, end; } RxFrag;
+typedef struct { uint32_t start, end; } RxFrag;
+typedef struct { uint32_t len, rare; char text[32]; } RxLiteral;
 typedef struct {
     ClackString pattern;
     size_t pos;
-    bool error;
+    bool error, reverse, either;
     ClackVec states, ranges;
+    uint32_t groups, saves;
+    uint32_t single; /* the one character that the last atom is, or RX_NONE */
+    int times;       /* of the last piece: 1 once, 2 at least once, 0 maybe not at all */
+    RxLiteral run, prefix, need;
 } RxCompiler;
 
 static bool rx_take(RxCompiler *c, char token) {
@@ -5819,13 +6356,13 @@ static uint32_t rx_scalar(RxCompiler *c) {
     return cp;
 }
 
-static size_t rx_state(RxCompiler *c, RxOp op) {
-    RxState s = {op, 0, 0, 0, 0, false};
+static uint32_t rx_state(RxCompiler *c, RxOp op) {
+    RxState s = {(uint8_t)op, false, 0, 0, 0, 0};
     clack_vec_push_raw(&c->states, &s);
-    return c->states.len - 1;
+    return (uint32_t)(c->states.len - 1);
 }
 
-static RxState *rx_at(RxCompiler *c, size_t i) { return &((RxState *)c->states.data)[i]; }
+static RxState *rx_at(RxCompiler *c, uint32_t i) { return &((RxState *)(void *)c->states.data)[i]; }
 
 static void rx_range(RxCompiler *c, uint32_t lo, uint32_t hi) {
     RxRange range = {lo, hi};
@@ -5851,29 +6388,37 @@ static uint32_t rx_literal(RxCompiler *c) {
         break;
     default: return ch;
     }
-    return UINT32_MAX;
+    return RX_NONE;
 }
 
-static void rx_class(RxCompiler *c, RxState *s) {
-    s->first = c->ranges.len;
+static void rx_class(RxCompiler *c, uint32_t state) {
+    uint32_t first = (uint32_t)c->ranges.len;
+    bool negate = false;
     if (rx_take(c, '[')) {
-        s->negate = rx_take(c, '^');
+        negate = rx_take(c, '^');
         while (!c->error && c->pos < c->pattern.len && c->pattern.data[c->pos] != ']') {
             uint32_t lo = rx_literal(c);
-            if (lo == UINT32_MAX) continue;
+            if (lo == RX_NONE) continue;
             uint32_t hi = lo;
             if (c->pos + 1 < c->pattern.len && c->pattern.data[c->pos + 1] != ']' && rx_take(c, '-')) {
                 hi = rx_literal(c);
-                if (hi == UINT32_MAX) c->error = true;
+                if (hi == RX_NONE) c->error = true;
             }
             rx_range(c, lo, hi);
         }
-        if (!rx_take(c, ']') || c->ranges.len == s->first) c->error = true;
+        if (!rx_take(c, ']') || c->ranges.len == first) c->error = true;
     } else {
         uint32_t ch = rx_literal(c);
-        if (ch != UINT32_MAX) rx_range(c, ch, ch);
+        if (ch != RX_NONE) rx_range(c, ch, ch);
     }
-    s->count = c->ranges.len - s->first;
+    RxState *s = rx_at(c, state);
+    s->negate = negate;
+    s->first = first;
+    s->count = (uint32_t)c->ranges.len - first;
+    if (c->error || negate || s->count != 1) return;
+    RxRange one = ((RxRange *)(void *)c->ranges.data)[first];
+    /* U+FFFD also stands for a byte that is not UTF-8, so it says nothing about the bytes of the text. */
+    if (one.lo == one.hi && one.lo != 0xfffd) c->single = one.lo;
 }
 
 static RxFrag rx_expr(RxCompiler *c, unsigned depth);
@@ -5897,27 +6442,47 @@ static bool rx_counts(RxCompiler *c, size_t *lo, size_t *hi) {
     return true;
 }
 
+/* One after the other, as the text is walked. */
+static RxFrag rx_then(RxCompiler *c, RxFrag a, RxFrag b) {
+    if (c->reverse) { RxFrag t = a; a = b; b = t; }
+    rx_at(c, a.end)->next = b.start;
+    return (RxFrag){a.start, b.end};
+}
+
 static RxFrag rx_atom(RxCompiler *c, unsigned depth) {
     RxFrag part;
+    c->single = RX_NONE;
     if (rx_take(c, '(')) {
+        uint32_t group = ++c->groups;
         part = rx_expr(c, depth + 1);
         if (!rx_take(c, ')')) c->error = true;
+        if (!c->reverse) {
+            uint32_t open = rx_state(c, RX_SAVE), close = rx_state(c, RX_SAVE), end = rx_state(c, RX_JUMP);
+            c->saves += 3;
+            rx_at(c, open)->first = group * 2;
+            rx_at(c, open)->next = part.start;
+            rx_at(c, close)->first = group * 2 + 1;
+            rx_at(c, part.end)->next = close;
+            rx_at(c, close)->next = end; /* others may lead to the end of a part, so it is never the save itself */
+            part = (RxFrag){open, end};
+        }
+        c->single = RX_NONE;
     } else {
         char token = c->pattern.data[c->pos];
         if (token == '*' || token == '+' || token == '?') c->error = true;
-        RxOp op = rx_take(c, '^') ? RX_BEGIN : rx_take(c, '$') ? RX_END : rx_take(c, '.') ? RX_ANY : RX_CLASS;
+        /* Walking from the end, the text begins at its end. */
+        RxOp op = rx_take(c, '^') ? (c->reverse ? RX_END : RX_BEGIN) : rx_take(c, '$') ? (c->reverse ? RX_BEGIN : RX_END) : rx_take(c, '.') ? RX_ANY : RX_CLASS;
         part.start = rx_state(c, op);
         part.end = rx_state(c, RX_JUMP);
-        RxState *s = rx_at(c, part.start);
-        s->next = part.end;
-        if (op == RX_CLASS) rx_class(c, s);
+        rx_at(c, part.start)->next = part.end;
+        if (op == RX_CLASS) rx_class(c, part.start);
     }
     return part;
 }
 
 /* Wraps a piece so it may match nothing (?), or any number of times (*). */
 static RxFrag rx_optional(RxCompiler *c, RxFrag part, bool loop) {
-    size_t split = rx_state(c, RX_SPLIT), end = rx_state(c, RX_JUMP);
+    uint32_t split = rx_state(c, RX_SPLIT), end = rx_state(c, RX_JUMP);
     rx_at(c, split)->next = part.start;
     rx_at(c, split)->alt = end;
     rx_at(c, part.end)->next = loop ? split : end;
@@ -5926,47 +6491,74 @@ static RxFrag rx_optional(RxCompiler *c, RxFrag part, bool loop) {
 
 static RxFrag rx_piece(RxCompiler *c, unsigned depth) {
     size_t atom = c->pos, lo, hi;
+    uint32_t groups = c->groups;
     RxFrag part = rx_atom(c, depth);
+    int times = 1;
     if (!c->error && rx_counts(c, &lo, &hi)) {
         /* Compile the atom once per repetition: required copies, then optional ones or a loop. */
-        size_t after = c->pos, copies = hi == SIZE_MAX ? lo + 1 : hi, empty = rx_state(c, RX_JUMP);
+        size_t after = c->pos, copies = hi == SIZE_MAX ? lo + 1 : hi;
+        uint32_t empty = rx_state(c, RX_JUMP), single = c->single, all_groups = c->groups;
         RxFrag all = {empty, empty};
         for (size_t i = 0; i < copies && !c->error; ++i) {
-            if (i) { c->pos = atom; part = rx_atom(c, depth); }
+            if (i) { c->pos = atom; c->groups = groups; part = rx_atom(c, depth); }
             if (i >= lo) part = rx_optional(c, part, hi == SIZE_MAX);
-            rx_at(c, part.end)->next = all.start;
-            all.start = part.start;
-            if (c->states.len > RX_STATE_LIMIT) c->error = true;
+            all = rx_then(c, all, part);
+            if (c->states.len - c->saves > RX_STATE_LIMIT) c->error = true;
         }
         c->pos = after;
+        c->groups = all_groups;
+        c->single = single;
+        c->times = lo ? 2 : 0;
         return all;
     }
     if (!c->error && c->pos < c->pattern.len) {
         char q = c->pattern.data[c->pos];
         if (q == '*' || q == '+' || q == '?') {
             ++c->pos;
-            size_t split = rx_state(c, RX_SPLIT);
-            size_t end = rx_state(c, RX_JUMP);
-            rx_at(c, split)->next = part.start;
-            rx_at(c, split)->alt = end;
-            rx_at(c, part.end)->next = q == '?' ? end : split;
-            if (q != '+') part.start = split;
-            part.end = end;
+            times = q == '+' ? 2 : 0;
+            uint32_t start = part.start;
+            part = rx_optional(c, part, q != '?');
+            if (q == '+') part.start = start;
         }
     }
+    c->times = times;
     return part;
 }
 
+static int rx_commonness(unsigned char b) {
+    if (b == ' ' || b == 'e' || b == 't' || b == 'a' || b == 'o' || b == 'i' || b == 'n' || b == 's' || b == 'r') return 4;
+    if ((b >= 'a' && b <= 'z') || b == '0' || b == '1' || b == '2' || b == '\n') return 3;
+    return (b >= '0' && b <= '9') || b >= 128 || b == '-' || b == ':' || b == '.' || b == ',' || b == '/' || b == '"' ? 2 : 1;
+}
+
+/* What was read letter by letter is over: the first is how every match begins, the longest is somewhere in every match. */
+static void rx_run_over(RxCompiler *c, bool first) {
+    for (uint32_t i = 1; i < c->run.len; ++i)
+        if (rx_commonness((unsigned char)c->run.text[i]) < rx_commonness((unsigned char)c->run.text[c->run.rare])) c->run.rare = i;
+    if (first) c->prefix = c->run;
+    if (c->run.len > c->need.len) c->need = c->run;
+    c->run.len = c->run.rare = 0;
+}
+
 static RxFrag rx_seq(RxCompiler *c, unsigned depth) {
-    size_t empty = rx_state(c, RX_JUMP);
+    uint32_t empty = rx_state(c, RX_JUMP);
     RxFrag seq = {empty, empty};
+    bool first = true;
     while (!c->error && c->pos < c->pattern.len) {
         char ch = c->pattern.data[c->pos];
         if (ch == ')' || ch == '|') break;
-        RxFrag part = rx_piece(c, depth);
-        rx_at(c, part.end)->next = seq.start;
-        seq.start = part.start;
+        seq = rx_then(c, seq, rx_piece(c, depth));
+        if (depth) continue;
+        bool sure = c->single != RX_NONE && c->times;
+        if (sure) {
+            char bytes[4];
+            size_t n = utf8_write(bytes, c->single);
+            if (c->run.len + n <= sizeof c->run.text) { memcpy(c->run.text + c->run.len, bytes, n); c->run.len += (uint32_t)n; }
+            else sure = false; /* what is there is enough */
+        }
+        if (!sure || c->times == 2) { rx_run_over(c, first); first = false; }
     }
+    if (!depth) rx_run_over(c, first);
     return seq;
 }
 
@@ -5974,8 +6566,9 @@ static RxFrag rx_expr(RxCompiler *c, unsigned depth) {
     if (depth > RX_DEPTH_LIMIT) c->error = true;
     RxFrag expr = rx_seq(c, depth);
     while (!c->error && rx_take(c, '|')) {
+        if (!depth) c->either = true;
         RxFrag right = rx_seq(c, depth);
-        size_t split = rx_state(c, RX_SPLIT);
+        uint32_t split = rx_state(c, RX_SPLIT);
         rx_at(c, split)->next = expr.start;
         rx_at(c, split)->alt = right.start;
         rx_at(c, right.end)->next = expr.end;
@@ -5984,124 +6577,771 @@ static RxFrag rx_expr(RxCompiler *c, unsigned depth) {
     return expr;
 }
 
-typedef struct { size_t state, end; } RxThread;
+/* A state of the DFA is the row of `next` at its number, so that a step is one look. What else there is to say about a state is in the
+ * bits above the row: a step that gives less than RX_SKIP, and not 0 for not known yet, needs no other look. */
+#define RX_HIT 0x80000000u  /* a match is here */
+#define RX_DEAD 0x40000000u /* there is none from here on */
+#define RX_SKIP 0x20000000u /* nothing has begun: go on to where a match may begin */
+#define RX_ROW (RX_SKIP - 1)
+#define RX_ROWS 1023u
+typedef struct { uint32_t at, len, value, hash; bool search, hit_at_end; } RxSet;
 typedef struct {
-    const RxState *states;
-    const RxRange *ranges;
-    size_t *seen, *stack;
-    RxThread *threads;
-    size_t len, pos, text_len, best;
-} RxMachine;
+    RxState *states;
+    RxRange *ranges;
+    uint32_t count, range_count, start;
+    bool fast, skips, never; /* has a DFA; may leave out text; a match begins where the walk does, or nowhere */
+    bool ready;              /* what follows is there, but for what a closure finds: rx_ready */
+    uint8_t ascii[128];      /* the kind of a character: two of a kind are never told apart */
+    uint32_t *kinds;         /* where each kind begins */
+    uint32_t kind_count, shift;
+    /* what a closure finds */
+    uint32_t *mark, *stack, *list, *other, epoch, found;
+    bool hit;
+    /* the DFA */
+    uint32_t *next, *pool, rows, room, most, pool_len, pool_room, forgot;
+    RxSet *sets;
+    uint16_t *slots; /* twice the room: the row of a hash */
+    uint32_t begins[2][2];
+    uint32_t *first, first_len; /* the states before anything was read */
+    bool may_begin[256];
+} RxProg;
+typedef struct {
+    char *pattern;
+    size_t len, bytes;
+    bool bad, used;
+    uint32_t groups;
+    RxLiteral prefix, need;
+    RxProg fore, *back; /* the one in reverse: made when it is needed */
+} Rx;
 
-static void rx_add(RxMachine *m, size_t state, size_t end) {
-    size_t n = 0;
-    m->stack[n++] = state;
-    while (n) {
-        size_t i = m->stack[--n];
-        if (m->seen[i] == m->pos) continue;
-        m->seen[i] = m->pos;
-        const RxState *s = &m->states[i];
-        switch (s->op) {
-        case RX_JUMP: m->stack[n++] = s->next; break;
-        case RX_SPLIT: m->stack[n++] = s->next; m->stack[n++] = s->alt; break;
-        case RX_BEGIN: if (!m->pos) m->stack[n++] = s->next; break;
-        case RX_END: if (m->pos == m->text_len) m->stack[n++] = s->next; break;
-        case RX_ACCEPT: m->best = end; break;
-        case RX_CLASS: case RX_ANY:
-            m->threads[m->len].state = i;
-            m->threads[m->len++].end = end;
-            break;
-        }
-    }
-}
-
-static bool rx_consumes(const RxMachine *m, const RxState *s, uint32_t cp) {
+static bool rx_consumes(const RxProg *p, const RxState *s, uint32_t cp) {
     if (s->op == RX_ANY) return cp != '\n';
-    for (size_t i = 0; i < s->count; ++i) {
-        RxRange r = m->ranges[s->first + i];
+    if (s->op != RX_CLASS) return false;
+    for (uint32_t i = 0; i < s->count; ++i) {
+        RxRange r = p->ranges[s->first + i];
         if (cp >= r.lo && cp <= r.hi) return !s->negate;
     }
     return s->negate;
 }
 
-static bool rx_run(ClackString pattern, ClackString text, size_t *ends) {
-    if (pattern.len > RX_PATTERN_LIMIT) return false;
-    RxCompiler c = {pattern, 0, false, clack_vec_new(sizeof(RxState)), clack_vec_new(sizeof(RxRange))};
-    RxFrag expr = rx_expr(&c, 0);
-    bool matched = false;
-    if (!c.error && c.pos == pattern.len) {
-        rx_at(&c, expr.end)->op = RX_ACCEPT;
-        size_t count = c.states.len;
-        RxMachine m = {0};
-        m.states = (const RxState *)c.states.data;
-        m.ranges = (const RxRange *)c.ranges.data;
-        m.seen = clack_alloc(size_mul(count, sizeof(size_t)));
-        memset(m.seen, 0xff, count * sizeof(size_t));
-        /* A split adds at most one pending state, once per position. */
-        m.stack = clack_calloc(count + 1, sizeof(size_t));
-        m.threads = clack_calloc(count, sizeof(RxThread));
-        RxThread *prev = clack_calloc(count, sizeof(RxThread));
-        m.text_len = m.pos = text.len;
-        m.best = SIZE_MAX;
-        for (;;) {
-            rx_add(&m, expr.start, m.pos);
-            if (m.best != SIZE_MAX) {
-                matched = true;
-                if (!ends) break;
-                ends[m.pos] = m.best;
-            }
-            if (!m.pos) break;
-            size_t begin = m.pos - 1;
-            while (begin && m.pos - begin < 4 && ((unsigned char)text.data[begin] & 0xc0) == 0x80) --begin;
-            uint32_t cp;
-            if (utf8_read(text.data + begin, m.pos - begin, &cp) != m.pos - begin) {
-                begin = m.pos - 1;
-                cp = 0xfffd;
-            }
-            m.pos = begin;
-            RxThread *swap = prev;
-            prev = m.threads;
-            m.threads = swap;
-            size_t n = m.len;
-            m.len = 0;
-            m.best = SIZE_MAX;
-            for (size_t j = 0; j < n; ++j) {
-                const RxState *s = &m.states[prev[j].state];
-                if (rx_consumes(&m, s, cp)) rx_add(&m, s->next, prev[j].end);
-            }
-        }
-        free(m.seen);
-        free(m.stack);
-        free(m.threads);
-        free(prev);
-    }
-    clack_vec_drop(&c.states);
-    clack_vec_drop(&c.ranges);
-    return matched;
+static void rx_next_epoch(RxProg *p) {
+    if (!++p->epoch) { memset(p->mark, 0, p->count * sizeof *p->mark); p->epoch = 1; }
 }
 
-bool clack_regex_is_match(ClackString pattern, ClackString text) { return rx_run(pattern, text, NULL); }
+/* All states that are reached without a character. `end`: at the end of the text, where only a match counts. */
+static void rx_close(RxProg *p, uint32_t state, bool begin, bool end) {
+    uint32_t n = 0;
+    p->stack[n++] = state; /* a split adds at most one that waits, once */
+    while (n) {
+        uint32_t i = p->stack[--n];
+        if (p->mark[i] == p->epoch) continue;
+        p->mark[i] = p->epoch;
+        const RxState *s = &p->states[i];
+        switch (s->op) {
+        case RX_SPLIT: p->stack[n++] = s->alt; p->stack[n++] = s->next; break;
+        case RX_BEGIN: if (begin) p->stack[n++] = s->next; break;
+        case RX_ACCEPT: p->hit = true; break;
+        case RX_JUMP: case RX_SAVE: p->stack[n++] = s->next; break;
+        case RX_END: if (end) { p->stack[n++] = s->next; break; } /* fall through */
+        default: if (!end) p->list[p->found++] = i;
+        }
+    }
+}
+
+static int rx_order(const void *a, const void *b) { uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b; return (x > y) - (x < y); }
+
+static void rx_sort(RxProg *p) {
+    uint32_t n = p->found;
+    if (n > 16) qsort(p->list, n, sizeof *p->list, rx_order);
+    else for (uint32_t i = 1; i < n; ++i) {
+        uint32_t x = p->list[i], j = i;
+        for (; j && p->list[j - 1] > x; --j) p->list[j] = p->list[j - 1];
+        p->list[j] = x;
+    }
+}
+
+static void rx_forget(RxProg *p) {
+    if (p->slots) memset(p->slots, 0, (size_t)p->room * 2 * sizeof *p->slots);
+    memset(p->begins, 0, sizeof p->begins);
+    p->rows = 1; /* row 0 is no state */
+    p->pool_len = 0;
+    ++p->forgot;
+}
+
+static void rx_slot(RxProg *p, uint32_t h, uint32_t row) {
+    while (p->slots[h & (p->room * 2 - 1)]) ++h;
+    p->slots[h & (p->room * 2 - 1)] = (uint16_t)row;
+}
+
+/* The state of the DFA for what the closure found. */
+static uint32_t rx_intern(RxProg *p, bool search, bool begin) {
+    uint32_t n = p->found;
+    bool hit = p->hit, at_end = hit;
+    if (!hit) {
+        rx_next_epoch(p);
+        for (uint32_t i = 0; i < n; ++i) if (p->states[p->list[i]].op == RX_END) rx_close(p, p->states[p->list[i]].next, begin, true);
+        at_end = p->hit;
+    }
+    rx_sort(p);
+    uint32_t flags = hit ? RX_HIT : 0, h = 2166136261u ^ (search | (uint32_t)at_end << 1 | flags);
+    for (uint32_t i = 0; i < n; ++i) h = (h ^ p->list[i]) * 16777619u;
+    h ^= h >> 15;
+    for (uint32_t slot = h; p->room; ++slot) {
+        uint32_t row = p->slots[slot & (p->room * 2 - 1)];
+        if (!row) break;
+        const RxSet *s = &p->sets[row];
+        if (s->hash == h && s->len == n && s->search == search && s->hit_at_end == at_end && (s->value & RX_HIT) == flags && !memcmp(p->pool + s->at, p->list, n * sizeof *p->list)) return s->value;
+    }
+    if (p->rows > p->most || (p->pool_len && p->pool_len + n > 65536)) rx_forget(p);
+    if (p->rows >= p->room) {
+        p->room = p->room ? p->room * 2 : 4;
+        p->next = clack_realloc(p->next, ((size_t)p->room << p->shift) * sizeof *p->next);
+        p->sets = clack_realloc(p->sets, p->room * sizeof *p->sets);
+        free(p->slots);
+        p->slots = clack_calloc((size_t)p->room * 2, sizeof *p->slots);
+        for (uint32_t row = 1; row < p->rows; ++row) rx_slot(p, p->sets[row].hash, row);
+    }
+    if (p->pool_len + n > p->pool_room) {
+        p->pool_room = p->pool_len + n > p->pool_room * 2 ? p->pool_len + n : p->pool_room * 2;
+        p->pool = clack_realloc(p->pool, p->pool_room * sizeof *p->pool);
+    }
+    uint32_t row = p->rows++;
+    rx_slot(p, h, row);
+    memset(p->next + ((size_t)row << p->shift), 0, sizeof *p->next << p->shift);
+    if (n) memcpy(p->pool + p->pool_len, p->list, n * sizeof *p->list);
+    if (!n && !at_end && (!search || p->never)) flags |= RX_DEAD;
+    if (search && p->skips && !at_end && n == p->first_len && !memcmp(p->list, p->first, n * sizeof *p->list)) flags |= RX_SKIP;
+    p->sets[row] = (RxSet){p->pool_len, n, row << p->shift | flags, h, search, at_end};
+    p->pool_len += n;
+    return p->sets[row].value;
+}
+
+/* The first state. `search`: a match may begin later, too. `begin`: here is where the text begins. */
+static uint32_t rx_begin(RxProg *p, bool search, bool begin) {
+    if (p->begins[search][begin]) return p->begins[search][begin];
+    rx_next_epoch(p);
+    p->found = 0; p->hit = false;
+    rx_close(p, p->start, begin, false);
+    uint32_t value = rx_intern(p, search, begin);
+    return p->begins[search][begin] = value;
+}
+
+static __attribute__((noinline)) uint32_t rx_step(RxProg *p, uint32_t row, uint32_t kind) {
+    RxSet from = p->sets[row >> p->shift];
+    uint32_t cp = p->kinds[kind];
+    rx_next_epoch(p);
+    p->found = 0; p->hit = false;
+    for (uint32_t i = 0; i < from.len; ++i) {
+        const RxState *s = &p->states[p->pool[from.at + i]];
+        if (rx_consumes(p, s, cp)) rx_close(p, s->next, false, false);
+    }
+    if (from.search) rx_close(p, p->start, false, false);
+    uint32_t had = p->forgot, value = rx_intern(p, from.search, false);
+    if (p->forgot == had) p->next[row + kind] = value; /* else all were forgotten, this row too */
+    return value;
+}
+
+static uint32_t rx_kind(const RxProg *p, uint32_t cp) {
+    if (cp < 128) return p->ascii[cp];
+    uint32_t lo = p->ascii[127], hi = p->kind_count;
+    while (hi - lo > 1) { uint32_t mid = (lo + hi) / 2; if (p->kinds[mid] <= cp) lo = mid; else hi = mid; }
+    return lo;
+}
+
+/* A character that is not ASCII, or one byte of what is no UTF-8: that counts as U+FFFD. */
+static __attribute__((noinline)) uint32_t rx_wide(ClackString t, size_t at, size_t *n) {
+    uint32_t cp;
+    if ((*n = utf8_read(t.data + at, t.len - at, &cp))) return cp;
+    *n = 1;
+    return 0xfffd;
+}
+static __attribute__((noinline)) uint32_t rx_wide_before(ClackString t, size_t at, size_t *n) {
+    size_t begin = at - 1;
+    uint32_t cp;
+    while (begin && at - begin < 4 && ((unsigned char)t.data[begin] & 0xc0) == 0x80) --begin;
+    *n = at - begin;
+    if (utf8_read(t.data + begin, *n, &cp) == *n) return cp;
+    *n = 1;
+    return 0xfffd;
+}
+
+static bool rx_cut(RxProg *p, uint32_t at) {
+    uint32_t lo = 0, hi = p->kind_count;
+    while (lo < hi) { uint32_t mid = (lo + hi) / 2; if (p->kinds[mid] < at) lo = mid + 1; else hi = mid; }
+    if (lo < p->kind_count && p->kinds[lo] == at) return true;
+    if (p->kind_count == RX_CLASS_LIMIT) return false;
+    memmove(p->kinds + lo + 1, p->kinds + lo, (p->kind_count - lo) * sizeof *p->kinds);
+    p->kinds[lo] = at;
+    ++p->kind_count;
+    return true;
+}
+
+static bool rx_compile(RxCompiler *c, RxProg *p, ClackString pattern, bool reverse) {
+    *c = (RxCompiler){.pattern = pattern, .reverse = reverse, .states = clack_vec_with_cap(sizeof(RxState), pattern.len * 3 + 8), .ranges = clack_vec_new(sizeof(RxRange))};
+    RxFrag expr = rx_expr(c, 0);
+    if (c->error || c->pos != pattern.len) { clack_vec_drop(&c->states); clack_vec_drop(&c->ranges); return false; }
+    rx_at(c, expr.end)->op = RX_ACCEPT;
+    uint32_t count = p->count = (uint32_t)c->states.len;
+    p->range_count = (uint32_t)c->ranges.len;
+    p->states = clack_realloc(c->states.data, count * sizeof(RxState));
+    p->ranges = clack_realloc(c->ranges.data, p->range_count * sizeof(RxRange));
+    /* Leave out the states that only lead to the next. No circle has none but those: a loop has a split. */
+    for (uint32_t i = 0; i < count; ++i) for (int alt = 0; alt < 2; ++alt) {
+        uint32_t *link = alt ? &p->states[i].alt : &p->states[i].next, to = *link;
+        if (p->states[i].op == RX_ACCEPT || (alt && p->states[i].op != RX_SPLIT)) continue;
+        while (p->states[to].op == RX_JUMP) to = p->states[to].next;
+        for (uint32_t at = *link, after; p->states[at].op == RX_JUMP; at = after) { after = p->states[at].next; p->states[at].next = to; }
+        *link = to;
+    }
+    p->start = expr.start;
+    while (p->states[p->start].op == RX_JUMP) p->start = p->states[p->start].next;
+    return true;
+}
+
+static void rx_room(RxProg *p) {
+    if (p->mark) return;
+    p->mark = clack_calloc((size_t)p->count * 4 + 2, sizeof *p->mark); /* the others come behind it */
+    p->stack = p->mark + p->count;
+    p->list = p->stack + p->count + 2;
+    p->other = p->list + p->count;
+}
+/* What a walk needs beside the NFA: made for the first text that gets that far. `prefix`: every match begins with a literal. */
+static void rx_ready(RxProg *p, bool prefix, bool reverse) {
+    if (p->ready) return;
+    p->ready = true;
+    rx_room(p);
+    uint32_t kinds_here[RX_CLASS_LIMIT];
+    p->kinds = kinds_here;
+    p->kinds[0] = 0;
+    p->kind_count = 1;
+    p->fast = true;
+    for (uint32_t i = 0; i < p->count && p->fast; ++i) if (p->states[i].op == RX_ANY) p->fast = rx_cut(p, '\n') && rx_cut(p, '\n' + 1);
+    for (uint32_t i = 0; i < p->range_count && p->fast; ++i) p->fast = rx_cut(p, p->ranges[i].lo) && rx_cut(p, p->ranges[i].hi + 1);
+    p->kinds = NULL;
+    if (!p->fast) { p->kind_count = 0; return; }
+    p->kinds = clack_alloc(p->kind_count * sizeof *p->kinds);
+    memcpy(p->kinds, kinds_here, p->kind_count * sizeof *p->kinds);
+    for (uint32_t kind = 0; kind < p->kind_count && p->kinds[kind] < 128; ++kind) memset(p->ascii + p->kinds[kind], (int)kind, 128 - p->kinds[kind]);
+    while (1u << p->shift < p->kind_count) ++p->shift;
+    p->most = 65536u >> p->shift;
+    if (p->most > RX_ROWS) p->most = RX_ROWS;
+    rx_forget(p);
+    /* What can begin a match in the middle of the text. One that may be empty begins everywhere. */
+    rx_next_epoch(p);
+    p->found = 0; p->hit = false;
+    rx_close(p, p->start, false, false);
+    bool empty = p->hit;
+    for (uint32_t i = 0; i < p->found; ++i) empty |= p->states[p->list[i]].op == RX_END;
+    p->never = !p->found && !empty;
+    if (p->found && !empty && !reverse) {
+        p->first_len = p->found;
+        rx_sort(p);
+        p->first = clack_alloc(p->found * sizeof *p->first);
+        memcpy(p->first, p->list, p->found * sizeof *p->first);
+        bool wide = false, all = true;
+        for (uint32_t kind = 0; kind < p->kind_count; ++kind) {
+            uint32_t from = p->kinds[kind], to = kind + 1 == p->kind_count ? RX_NONE : p->kinds[kind + 1];
+            bool may = false;
+            for (uint32_t i = 0; i < p->first_len && !may; ++i) may = rx_consumes(p, &p->states[p->first[i]], from);
+            if (from < 128) memset(p->may_begin + from, may, (to < 128 ? to : 128) - from);
+            wide |= may && to > 128;
+            all &= may;
+        }
+        memset(p->may_begin + 128, wide, 128);
+        p->skips = prefix || !all;
+    }
+}
+
+static void rx_prog_free(RxProg *p) {
+    free(p->states); free(p->ranges); free(p->kinds); free(p->mark);
+    free(p->next); free(p->pool); free(p->sets); free(p->slots); free(p->first);
+}
+static void rx_free(Rx *rx) {
+    rx_prog_free(&rx->fore);
+    if (rx->back) { rx_prog_free(rx->back); free(rx->back); }
+    free(rx->pattern);
+    free(rx);
+}
+static size_t rx_prog_bytes(const RxProg *p) {
+    return p->count * (sizeof(RxState) + 4 * sizeof(uint32_t)) + p->range_count * sizeof(RxRange) + (p->kind_count + p->first_len + (size_t)p->pool_room) * sizeof(uint32_t)
+        + ((size_t)p->room << p->shift) * sizeof(uint32_t) + p->room * sizeof(RxSet) + (size_t)p->room * 2 * sizeof(uint16_t);
+}
+static RxProg *rx_back(Rx *rx) {
+    if (!rx->back) {
+        RxCompiler c;
+        rx->back = clack_calloc(1, sizeof *rx->back);
+        rx_compile(&c, rx->back, CLACK_STR(rx->pattern, rx->len), true);
+        rx_ready(rx->back, false, true);
+    }
+    return rx->back;
+}
+
+/* ---- What a thread keeps ---- */
+typedef struct { Rx *of[RX_KEPT]; int count; size_t bytes; } RxCache; /* the last that was used comes first */
+static _Thread_local RxCache *rx_cache;
+static void rx_cache_end(void *of) {
+    RxCache *cache = of;
+    rx_cache = NULL;
+    for (int i = 0; i < cache->count; ++i) rx_free(cache->of[i]);
+    free(cache);
+}
+/* Released with its thread, whoever started that. */
+#if defined(__wasm__)
+static bool rx_cache_owned(RxCache *cache) { (void)cache; return true; } /* one thread, which ends with the program */
+#elif defined(_WIN32)
+static INIT_ONCE rx_cache_once = INIT_ONCE_STATIC_INIT;
+static DWORD rx_cache_key = FLS_OUT_OF_INDEXES;
+static VOID WINAPI rx_cache_ends(PVOID of) { if (of) rx_cache_end(of); }
+static BOOL CALLBACK rx_cache_key_made(PINIT_ONCE once, PVOID with, PVOID *out) { (void)once; (void)with; (void)out; rx_cache_key = FlsAlloc(rx_cache_ends); return TRUE; }
+static bool rx_cache_owned(RxCache *cache) {
+    InitOnceExecuteOnce(&rx_cache_once, rx_cache_key_made, NULL, NULL);
+    return rx_cache_key != FLS_OUT_OF_INDEXES && FlsSetValue(rx_cache_key, cache);
+}
+#else
+#include <pthread.h>
+static pthread_once_t rx_cache_once = PTHREAD_ONCE_INIT;
+static pthread_key_t rx_cache_key;
+static bool rx_cache_keyed;
+static void rx_cache_key_made(void) { rx_cache_keyed = !pthread_key_create(&rx_cache_key, rx_cache_end); }
+static bool rx_cache_owned(RxCache *cache) {
+    pthread_once(&rx_cache_once, rx_cache_key_made);
+    return rx_cache_keyed && !pthread_setspecific(rx_cache_key, cache);
+}
+#endif
+
+static Rx *rx_open(ClackString pattern) {
+    RxCache *cache = rx_cache;
+    if (!cache) {
+        cache = clack_calloc(1, sizeof *cache);
+        if (rx_cache_owned(cache)) rx_cache = cache;
+        else { free(cache); cache = NULL; }
+    }
+    for (int i = 0; cache && i < cache->count; ++i) {
+        Rx *rx = cache->of[i];
+        if (rx->len != pattern.len || (pattern.len && memcmp(rx->pattern, pattern.data, pattern.len))) continue;
+        memmove(cache->of + 1, cache->of, (size_t)i * sizeof *cache->of);
+        return cache->of[0] = rx;
+    }
+    Rx *rx = clack_calloc(1, sizeof *rx);
+    rx->len = pattern.len;
+    rx->pattern = clack_alloc(pattern.len);
+    if (pattern.len) memcpy(rx->pattern, pattern.data, pattern.len);
+    RxCompiler c;
+    rx->bad = !rx_compile(&c, &rx->fore, pattern, false);
+    rx->groups = c.groups;
+    if (!c.either) { rx->prefix = c.prefix; rx->need = c.need; }
+    if (!cache) return rx;
+    if (cache->count == RX_KEPT) { Rx *last = cache->of[--cache->count]; cache->bytes -= last->bytes; rx_free(last); }
+    memmove(cache->of + 1, cache->of, (size_t)cache->count++ * sizeof *cache->of);
+    return cache->of[0] = rx;
+}
+/* After each use, as the DFA grows with the texts: what is too much goes, if need be this one. */
+static void rx_close_use(Rx *rx) {
+    RxCache *cache = rx_cache;
+    if (!cache) { rx_free(rx); return; }
+    rx->used = true;
+    size_t bytes = sizeof *rx + rx->len + rx_prog_bytes(&rx->fore) + (rx->back ? sizeof *rx->back + rx_prog_bytes(rx->back) : 0);
+    cache->bytes += bytes - rx->bytes;
+    rx->bytes = bytes;
+    while (cache->bytes > RX_KEPT_BYTES) { Rx *last = cache->of[--cache->count]; cache->bytes -= last->bytes; rx_free(last); }
+}
+
+/* ---- Walking a text ---- */
+static size_t rx_find(const RxLiteral *l, ClackString t, size_t from) {
+    if (t.len < l->len) return SIZE_MAX;
+    for (size_t last = t.len - l->len; from <= last; ++from) {
+        const char *p = memchr(t.data + from + l->rare, l->text[l->rare], last - from + 1);
+        if (!p) break;
+        from = (size_t)(p - t.data) - l->rare;
+        if (!memcmp(t.data + from, l->text, l->len)) return from;
+    }
+    return SIZE_MAX;
+}
+/* The first place from `at` on where a match may begin: text.len when there is none. Only where no match is empty. */
+static inline size_t rx_skip(const Rx *rx, ClackString t, size_t at) {
+    if (rx->prefix.len) { size_t to = rx_find(&rx->prefix, t, at); return to == SIZE_MAX ? t.len : to; }
+    const bool *may = rx->fore.may_begin;
+    while (t.len - at >= 4) {
+        if (may[(unsigned char)t.data[at]]) return at;
+        if (may[(unsigned char)t.data[at + 1]]) return at + 1;
+        if (may[(unsigned char)t.data[at + 2]]) return at + 2;
+        if (may[(unsigned char)t.data[at + 3]]) return at + 3;
+        at += 4;
+    }
+    while (at < t.len && !may[(unsigned char)t.data[at]]) ++at;
+    return at;
+}
+
+/* Steps until something has to be looked at, or the text is over. */
+static inline uint32_t rx_walk(RxProg *p, ClackString t, size_t *from, uint32_t s) {
+    const uint32_t *next = p->next;
+    size_t at = *from;
+    s &= RX_ROW;
+    while (at < t.len) {
+        unsigned char b = (unsigned char)t.data[at];
+        size_t n = 1;
+        uint32_t kind = CLACK_LIKELY(b < 128) ? p->ascii[b] : rx_kind(p, rx_wide(t, at, &n)), to = next[s + kind];
+        if (CLACK_UNLIKELY(!to)) { to = rx_step(p, s, kind); next = p->next; }
+        at += n;
+        s = to;
+        if (to >= RX_SKIP) break;
+    }
+    *from = at;
+    return s;
+}
+static inline bool rx_hit_at_end(const RxProg *p, uint32_t s) { return p->sets[(s & RX_ROW) >> p->shift].hit_at_end; }
+
+/* A DFA only pays when it is used again. A pattern that is new does with its NFA for a text that is short: the longest match at `from`, or
+ * with `search` whether one is anywhere from there on. */
+#define RX_SHORT 48
+static size_t rx_once(RxProg *p, ClackString t, size_t from, bool search, size_t *read) {
+    size_t at = from, end = SIZE_MAX, n = 1;
+    rx_room(p);
+    rx_next_epoch(p);
+    p->found = 0; p->hit = false;
+    rx_close(p, p->start, !at, false);
+    for (;; at += n) {
+        if (p->hit) { end = at; if (search) break; }
+        if (at == t.len || (!p->found && !search)) break;
+        unsigned char b = (unsigned char)t.data[at];
+        n = 1;
+        uint32_t cp = b < 128 ? b : rx_wide(t, at, &n), had = p->found, *was = p->list;
+        p->list = p->other; p->other = was;
+        rx_next_epoch(p);
+        p->found = 0; p->hit = false;
+        for (uint32_t i = 0; i < had; ++i) if (rx_consumes(p, &p->states[was[i]], cp)) rx_close(p, p->states[was[i]].next, false, false);
+        if (search) rx_close(p, p->start, false, false);
+    }
+    *read = at;
+    if (at == t.len && !p->hit) {
+        rx_next_epoch(p);
+        for (uint32_t i = 0; i < p->found; ++i) if (p->states[p->list[i]].op == RX_END) rx_close(p, p->states[p->list[i]].next, !at, true);
+        if (p->hit) end = at;
+    }
+    return end;
+}
+
+/* The longest match at `from`, or SIZE_MAX. `read`: how far it had to look. */
+static size_t rx_longest(Rx *rx, ClackString t, size_t from, size_t *read) {
+    RxProg *p = &rx->fore;
+    if (!p->ready) return rx_once(p, t, from, false, read);
+    size_t at = from, end = SIZE_MAX;
+    uint32_t s = rx_begin(p, false, !from);
+    for (;;) {
+        if (s & RX_HIT) end = at;
+        if (s & RX_DEAD) break;
+        if (at == t.len) { if (rx_hit_at_end(p, s)) end = at; break; }
+        s = rx_walk(p, t, &at, s);
+    }
+    *read = at;
+    return end;
+}
+
+/* The NFA in reverse, from the end down to `least`: the longest match at every start, in `ends`. Threads that came first have later ends,
+ * so the first one to reach a state is the one to keep. Without `ends`: whether there is a match. */
+typedef struct { uint32_t state; size_t end; } RxThread;
+static bool rx_ends(RxProg *p, ClackString t, size_t least, size_t *ends) {
+    RxThread *now = clack_alloc(size_mul(p->count, sizeof *now)), *then = clack_alloc(size_mul(p->count, sizeof *then));
+    size_t count = 0, at = t.len;
+    bool any = false;
+    rx_next_epoch(p);
+    size_t best = SIZE_MAX;
+    for (;;) {
+        p->found = 0; p->hit = false;
+        rx_close(p, p->start, at == t.len, !at);
+        for (uint32_t i = 0; i < p->found; ++i) if (p->states[p->list[i]].op != RX_END) now[count++] = (RxThread){p->list[i], at};
+        if (p->hit && best == SIZE_MAX) best = at;
+        if (best != SIZE_MAX) { any = true; if (!ends) break; }
+        if (ends) ends[at - least] = best;
+        if (at == least) break;
+        size_t n = 1;
+        unsigned char b = (unsigned char)t.data[at - 1];
+        uint32_t cp = b < 128 ? b : rx_wide_before(t, at, &n);
+        at -= n;
+        RxThread *swap = then; then = now; now = swap;
+        size_t had = count;
+        count = 0; best = SIZE_MAX;
+        rx_next_epoch(p);
+        for (size_t j = 0; j < had; ++j) {
+            const RxState *s = &p->states[then[j].state];
+            if (!rx_consumes(p, s, cp)) continue;
+            p->found = 0; p->hit = false;
+            rx_close(p, s->next, false, !at);
+            for (uint32_t i = 0; i < p->found; ++i) if (p->states[p->list[i]].op != RX_END) now[count++] = (RxThread){p->list[i], then[j].end};
+            if (p->hit && best == SIZE_MAX) best = then[j].end;
+        }
+    }
+    free(now);
+    free(then);
+    return any;
+}
+
+static bool rx_any(Rx *rx, ClackString t) {
+    RxProg *p = &rx->fore;
+    if (rx->need.len && rx_find(&rx->need, t, 0) == SIZE_MAX) return false;
+    size_t at = 0;
+    if (!rx->used && t.len <= RX_SHORT) return rx_once(p, t, 0, true, &at) != SIZE_MAX;
+    rx_ready(p, rx->prefix.len != 0, false);
+    if (!p->fast) return rx_ends(rx_back(rx), t, 0, NULL);
+    uint32_t s = rx_begin(p, true, true);
+    for (;;) {
+        if (s & RX_HIT) return true;
+        if (s & RX_DEAD) return false;
+        if (s & RX_SKIP) at = rx_skip(rx, t, at);
+        if (at == t.len) return rx_hit_at_end(p, s);
+        s = rx_walk(p, t, &at, s);
+    }
+}
+
+/* Marks every place from `least` on where a match begins. */
+static uint64_t *rx_marked(Rx *rx, ClackString t, size_t least) {
+    RxProg *p = rx_back(rx);
+    uint64_t *marks = clack_calloc((t.len - least) / 64 + 1, sizeof *marks);
+    size_t at = t.len;
+    for (uint32_t s = rx_begin(p, true, true);;) {
+        if (s & RX_HIT || (!at && rx_hit_at_end(p, s))) marks[(at - least) / 64] |= UINT64_C(1) << (at - least) % 64;
+        if (s & RX_DEAD || at == least) return marks;
+        size_t n = 1;
+        unsigned char b = (unsigned char)t.data[at - 1];
+        uint32_t kind = b < 128 ? p->ascii[b] : rx_kind(p, rx_wide_before(t, at, &n)), row = s & RX_ROW;
+        s = p->next[row + kind];
+        if (CLACK_UNLIKELY(!s)) s = rx_step(p, row, kind);
+        at -= n;
+    }
+}
+
+/* One match after the other. */
+typedef enum { RX_TRIED, RX_MARKED, RX_ENDS } RxHow;
+typedef struct {
+    Rx *rx;
+    ClackString t;
+    RxHow how;
+    size_t at, last;    /* where to look from; the end of the match before */
+    size_t need, spent; /* where the next literal is; what was read for nothing */
+    size_t base;        /* where this way of looking began */
+    uint64_t *marks;
+    size_t *ends;
+} RxScan;
+
+static void rx_scan_ends(RxScan *x) {
+    x->how = RX_ENDS;
+    x->base = x->at;
+    x->ends = clack_alloc(size_mul(size_add(x->t.len - x->at, 1), sizeof *x->ends));
+    memset(x->ends, 0xff, (x->t.len - x->at + 1) * sizeof *x->ends);
+    rx_ends(rx_back(x->rx), x->t, x->at, x->ends);
+}
+static void rx_scan_end(RxScan *x) { free(x->marks); free(x->ends); }
+static size_t rx_further(ClackString t, size_t at) {
+    size_t n = 1;
+    if (at < t.len && (unsigned char)t.data[at] >= 128) rx_wide(t, at, &n);
+    return at + n;
+}
+
+static bool rx_scan(RxScan *x, size_t *start, size_t *end) {
+    Rx *rx = x->rx;
+    ClackString t = x->t;
+    bool once = !rx->used && t.len <= RX_SHORT;
+    if (!rx->fore.ready && !once) {
+        if (rx->need.len && rx_find(&rx->need, t, 0) == SIZE_MAX) return false;
+        rx_ready(&rx->fore, rx->prefix.len != 0, false);
+    }
+    if (x->how == RX_TRIED && !once && !rx->fore.fast) rx_scan_ends(x);
+    while (x->at <= t.len) {
+        size_t at = x->at, to, read;
+        if (x->how == RX_ENDS) {
+            if ((to = x->ends[at - x->base]) == SIZE_MAX) { ++x->at; continue; }
+        } else {
+            size_t passed = at - x->base, left = t.len - at;
+            if (x->how == RX_TRIED && !once && x->spent > 4 * passed + left + 256) {
+                x->how = RX_MARKED;
+                x->base = at; x->spent = 0;
+                x->marks = rx_marked(rx, t, at);
+            } else if (x->how == RX_MARKED && x->spent / 32 > passed + left / 4 + 128) { rx_scan_ends(x); continue; }
+            if (rx->need.len && (!x->need || x->need - 1 < at)) { /* one more than the place: 0 is not known yet */
+                if ((x->need = rx_find(&rx->need, t, at) + 1) == 0) return false;
+            }
+            if (x->how == RX_MARKED) {
+                size_t bit = at - x->base, word = bit / 64, words = (t.len - x->base) / 64 + 1;
+                uint64_t bits = x->marks[word] >> bit % 64 << bit % 64;
+                while (!bits) { if (++word == words) return false; bits = x->marks[word]; }
+                at = x->base + word * 64 + (size_t)__builtin_ctzll(bits);
+            } else if (at) {
+                if (rx->fore.never) return false;
+                if (rx->fore.skips && (at = rx_skip(rx, t, at)) == t.len) return false;
+            }
+            to = rx_longest(rx, t, at, &read);
+            x->spent += read - (to == SIZE_MAX ? at : to);
+            if (to == SIZE_MAX) { x->at = rx_further(t, at); continue; }
+        }
+        if (to == at) {
+            x->at = rx_further(t, at);
+            if (at && at == x->last) continue; /* nothing, right behind a match */
+        } else x->at = to;
+        *start = at;
+        *end = x->last = to;
+        return true;
+    }
+    return false;
+}
+
+/* The groups of the match from..to. Each pass carries as many of them as fit in a fixed room: which way is taken does not depend on them. */
+static void rx_groups(Rx *rx, ClackString t, size_t from, size_t to, size_t *slots) {
+    RxProg *p = &rx->fore;
+    rx_room(p);
+    uint32_t live = 0;
+    for (uint32_t i = 0; i < p->count; ++i) live += p->states[i].op == RX_CLASS || p->states[i].op == RX_ANY;
+    uint32_t many = 65536 / (live + 1), width;
+    many = !many ? 1 : many > rx->groups ? rx->groups : many;
+    width = many * 2;
+    typedef struct { uint32_t state; size_t old; } Todo; /* a state, or the slot to put back: then `state` has the top bit */
+    Todo *todo = clack_alloc(((size_t)p->count * 2 + 2) * sizeof *todo);
+    size_t *carried = clack_alloc(((size_t)live + 1) * 2 * width * sizeof *carried), *here = clack_alloc(width * sizeof *here);
+    uint32_t *threads = clack_alloc(((size_t)live + 1) * 2 * sizeof *threads);
+    for (uint32_t low = 1; low <= rx->groups; low += many) {
+        size_t *now = carried, *then = carried + ((size_t)live + 1) * width;
+        uint32_t *now_at = threads, *then_at = threads + live + 1, had = 0;
+        size_t at = from, next = from;
+        for (uint32_t cp = 0;; at = next) {
+            uint32_t count = 0;
+            bool over = false;
+            rx_next_epoch(p);
+            /* At the first place there is one thread, which has read nothing. */
+            for (uint32_t j = 0; j < (at == from ? 1 : had) && !over; ++j) {
+                uint32_t state = p->start;
+                if (at != from) {
+                    const RxState *s = &p->states[then_at[j]];
+                    if (!rx_consumes(p, s, cp)) continue;
+                    state = s->next;
+                    memcpy(here, then + (size_t)j * width, width * sizeof *here);
+                } else memset(here, 0xff, width * sizeof *here);
+                uint32_t n = 0;
+                todo[n++] = (Todo){state, 0};
+                while (n && !over) {
+                    Todo x = todo[--n];
+                    if (x.state >> 31) { here[x.state & 0x7fffffff] = x.old; continue; }
+                    if (p->mark[x.state] == p->epoch) continue;
+                    p->mark[x.state] = p->epoch;
+                    const RxState *s = &p->states[x.state];
+                    switch (s->op) {
+                    case RX_SPLIT: todo[n++] = (Todo){s->alt, 0}; todo[n++] = (Todo){s->next, 0}; break;
+                    case RX_BEGIN: if (!at) todo[n++] = (Todo){s->next, 0}; break;
+                    case RX_END: if (at == t.len) todo[n++] = (Todo){s->next, 0}; break;
+                    case RX_SAVE:
+                        if (s->first >= low * 2 && s->first - low * 2 < width) {
+                            uint32_t slot = s->first - low * 2;
+                            todo[n++] = (Todo){slot | 0x80000000u, here[slot]};
+                            here[slot] = at;
+                        }
+                        todo[n++] = (Todo){s->next, 0};
+                        break;
+                    case RX_JUMP: todo[n++] = (Todo){s->next, 0}; break;
+                    case RX_ACCEPT:
+                        if (at != to) break;
+                        for (uint32_t i = 0; i < width && low * 2 + i < (rx->groups + 1) * 2; ++i) slots[low * 2 + i] = here[i];
+                        over = true;
+                        break;
+                    default:
+                        now_at[count] = x.state;
+                        memcpy(now + (size_t)count++ * width, here, width * sizeof *here);
+                    }
+                }
+            }
+            if (over || at == to) break;
+            size_t n = 1;
+            unsigned char b = (unsigned char)t.data[at];
+            cp = b < 128 ? b : rx_wide(t, at, &n);
+            next = at + n;
+            size_t *swap = then; then = now; now = swap;
+            uint32_t *swap_at = then_at; then_at = now_at; now_at = swap_at;
+            had = count;
+        }
+    }
+    free(todo); free(carried); free(here); free(threads);
+}
+
+bool clack_regex_is_match(ClackString pattern, ClackString text) {
+    if (pattern.len > RX_PATTERN_LIMIT) return false;
+    Rx *rx = rx_open(pattern);
+    bool is = !rx->bad && rx_any(rx, text);
+    rx_close_use(rx);
+    return is;
+}
+
+static ClackString rx_part(ClackString t, size_t from, size_t to) { return from == to ? clack_str_new() : clack_str_from_len(t.data + from, to - from); }
+
+bool clack_regex_find(ClackString pattern, ClackString text, ClackString *out) {
+    *out = clack_str_new();
+    if (pattern.len > RX_PATTERN_LIMIT) return false;
+    Rx *rx = rx_open(pattern);
+    RxScan x = {.rx = rx, .t = text};
+    size_t from, to;
+    bool is = !rx->bad && rx_scan(&x, &from, &to);
+    if (is) *out = rx_part(text, from, to);
+    rx_scan_end(&x);
+    rx_close_use(rx);
+    return is;
+}
+
+ClackVec clack_regex_find_all(ClackString pattern, ClackString text) {
+    ClackVec all = clack_vec_new(sizeof(ClackString));
+    if (pattern.len > RX_PATTERN_LIMIT) return all;
+    Rx *rx = rx_open(pattern);
+    RxScan x = {.rx = rx, .t = text};
+    size_t from, to;
+    while (!rx->bad && rx_scan(&x, &from, &to)) {
+        ClackString one = rx_part(text, from, to);
+        clack_vec_push_raw(&all, &one);
+    }
+    rx_scan_end(&x);
+    rx_close_use(rx);
+    return all;
+}
+
+bool clack_regex_captures(ClackString pattern, ClackString text, ClackVec *out) {
+    *out = clack_vec_new(sizeof(ClackString));
+    if (pattern.len > RX_PATTERN_LIMIT) return false;
+    Rx *rx = rx_open(pattern);
+    RxScan x = {.rx = rx, .t = text};
+    size_t from, to;
+    bool is = !rx->bad && rx_scan(&x, &from, &to);
+    rx_scan_end(&x);
+    if (is) {
+        uint32_t count = rx->groups + 1;
+        size_t *slots = clack_alloc((size_t)count * 2 * sizeof *slots);
+        memset(slots, 0xff, (size_t)count * 2 * sizeof *slots);
+        slots[0] = from; slots[1] = to;
+        if (rx->groups) rx_groups(rx, text, from, to, slots);
+        *out = clack_vec_with_cap(sizeof(ClackString), count);
+        for (uint32_t i = 0; i < count; ++i) {
+            ClackString one = slots[i * 2 + 1] == SIZE_MAX ? clack_str_new() : rx_part(text, slots[i * 2], slots[i * 2 + 1]);
+            clack_vec_push_raw(out, &one);
+        }
+        free(slots);
+    }
+    rx_close_use(rx);
+    return is;
+}
 
 ClackString clack_regex_replace_all(ClackString pattern, ClackString text, ClackString repl) {
-    size_t bytes = size_mul(size_add(text.len, 1), sizeof(size_t));
-    size_t *ends = clack_alloc(bytes);
-    memset(ends, 0xff, bytes);
-    if (!rx_run(pattern, text, ends)) { free(ends); return clack_str_clone(text); }
-    ClackString out = str_buffer(text.len);
-    size_t start = 0, i = 0;
-    while (i <= text.len) {
-        size_t end = ends[i];
-        if (end == SIZE_MAX || (end == i && i && i == start)) { ++i; continue; }
-        if (start < i) clack_str_push_len(&out, text.data + start, i - start);
-        clack_str_push_str(&out, repl);
-        start = end;
-        i = end == i ? i + 1 : end;
+    if (pattern.len > RX_PATTERN_LIMIT) return clack_str_clone(text);
+    Rx *rx = rx_open(pattern);
+    RxScan x = {.rx = rx, .t = text};
+    size_t from, to, copied = 0;
+    ClackString out;
+    if (rx->bad || !rx_scan(&x, &from, &to)) out = clack_str_clone(text);
+    else {
+        out = str_buffer(size_add(text.len, repl.len));
+        do {
+            clack_str_push_len(&out, text.data + copied, from - copied);
+            clack_str_push_str(&out, repl);
+            copied = to;
+        } while (rx_scan(&x, &from, &to));
+        clack_str_push_len(&out, text.data + copied, text.len - copied);
     }
-    if (start < text.len) clack_str_push_len(&out, text.data + start, text.len - start);
-    free(ends);
+    rx_scan_end(&x);
+    rx_close_use(rx);
     return out;
 }
-
 
 /* ---- Terminal (raw mode, window size, key input) ---- */
 #ifndef _WIN32

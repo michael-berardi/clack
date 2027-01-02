@@ -55,6 +55,20 @@ static void std_index(Sema *s) {
         }
     }
     for (int i=0;i<s->std_count;i++) for (int j=0;s->std[i].kind=='n' && j<s->std_count;j++) if (s->std[j].kind!='n' && eq(s->std[j].as,s->std[i].as)) s->std[i].kind=s->std[j].kind;
+    unsigned tcap=64; while (tcap<2u*(unsigned)s->std_count) tcap*=2;
+    s->std_tok_mask=tcap-1;
+    s->std_tok_at=arena_alloc(s->a,sizeof(int)*tcap); memset(s->std_tok_at,0,sizeof(int)*tcap);
+    s->std_tok_next=arena_alloc(s->a,sizeof(int)*(size_t)(s->std_count+1));
+    for (int i=s->std_count-1;i>=0;i--) {
+        const StdName *e=&s->std[i];
+        if (e->kind=='f' || e->kind=='c') continue;
+        size_t alen=strlen(e->as);
+        if (alen<=5) continue;
+        size_t blen=alen-5;
+        unsigned h=2166136261u; for (size_t q=0;q<blen;q++) h=(h^(unsigned char)e->as[q])*16777619u; h^=h>>15;
+        unsigned slot=h&s->std_tok_mask;
+        s->std_tok_next[i]=s->std_tok_at[slot]; s->std_tok_at[slot]=i+1;
+    }
 }
 /* The entry a whole path starts with, and what follows it. */
 static const StdName *std_entry(Sema *s,const char *path,const char **rest) {
@@ -268,11 +282,12 @@ static Item *std_item(Sema *s,Expr *e,char kind) {
 /* In the text of the library itself every type and trait of it gets its whole name. */
 static void std_token(Sema *s,TokenList *ts,int i) {
     Token *t=&ts->items[i];
-    if (*t->text<'A' || *t->text>'Z' || (i && ts->items[i-1].kind==TOK_DOT)) return;
-    for (int k=0;k<s->std_count;k++) {
+    if (*t->text<'A' || *t->text>'Z' || (i && ts->items[i-1].kind==TOK_DOT) || !s->std_tok_at) return;
+    unsigned h=2166136261u; for (size_t q=0;q<t->len;q++) h=(h^(unsigned char)t->text[q])*16777619u; h^=h>>15;
+    for (int k=s->std_tok_at[h&s->std_tok_mask]-1;k>=0;k=s->std_tok_next[k]-1) {
         const StdName *e=&s->std[k];
         size_t n=strlen(e->as);
-        if (e->kind=='f' || e->kind=='c' || n!=t->len+5 || strncmp(e->as,t->text,t->len)) continue;
+        if (n!=t->len+5 || memcmp(e->as,t->text,t->len)) continue;
         if (eq(e->as,"Error__std") && i && ts->items[i-1].kind==TOK_IMPL && i+1<ts->count && ts->items[i+1].kind==TOK_FOR) return;  /* `impl Error for Error`: the trait and io::Error */
         t->text=e->as; t->len=n; return;
     }

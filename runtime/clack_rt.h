@@ -727,7 +727,8 @@ ClackString clack_json_key(const ClackJson *v, size_t i); /* the name of the i-t
 ClackJson *clack_json_at(const ClackJson *v, size_t i);   /* the i-th value in a list or an object that has that many */
 
 /* Set/push take ownership of an independent root. Getters return borrowed
- * children; clone them before transferring ownership to another container. */
+ * children; clone them before transferring ownership to another container. A clone of a large part of what was read or cloned shares it until
+ * one of the two changes. */
 ClackJson *clack_json_null(void);
 ClackJson *clack_json_bool(bool b);
 ClackJson *clack_json_int(int64_t i);
@@ -759,19 +760,44 @@ ClackString clack_json_stringify_canonical(const ClackJson *v);
 
 /* ---- Typed JSON (serde) ---- */
 typedef struct ClackJsonOut {
-    char *data;
-    size_t len, cap;
+    char *data, *to, *end;  /* `to`: where the next byte goes; behind `end` is room for CLACK_JSON_BEHIND more */
     unsigned depth;
     bool pretty;
     bool wide;      /* a f32 is written as the f64 it is: what `to_value` keeps; and what no Value holds is refused */
     bool fresh;     /* nothing yet since the last `[` or `{` */
     ClackString error;  /* what went wrong, mostly as an `impl Serialize` of the program says */
 } ClackJsonOut;
-void clack_jw_raw(ClackJsonOut *o, const char *s, size_t n);
-void clack_jw_open(ClackJsonOut *o, char c);
-void clack_jw_item(ClackJsonOut *o);
+enum { CLACK_JSON_BEHIND = 32 };
+static inline size_t clack_jw_len(const ClackJsonOut *o) { return o->data ? (size_t)(o->to - o->data) : 0; }
+void clack_jw_more(ClackJsonOut *o, size_t n);
+static inline char *clack_jw_room(ClackJsonOut *o, size_t n) {
+    if (CLACK_UNLIKELY(!o->data || (size_t)(o->end - o->to) < n)) clack_jw_more(o, n);
+    return o->to;
+}
+static inline void clack_jw_raw(ClackJsonOut *o, const char *s, size_t n) {
+    char *to = clack_jw_room(o, n);
+    if (n) memcpy(to, s, n);
+    o->to = to + n;
+}
+void clack_jw_lines(ClackJsonOut *o, const char *s, size_t n);
+static inline void clack_jw_open(ClackJsonOut *o, char c) { *clack_jw_room(o, 1) = c; ++o->to; ++o->depth; o->fresh = true; }
+static inline void clack_jw_item(ClackJsonOut *o) {
+    if (CLACK_UNLIKELY(o->pretty)) { clack_jw_lines(o, ",", 1); return; }
+    *clack_jw_room(o, 1) = ',';
+    o->to += !o->fresh; o->fresh = false;
+}
+static inline void clack_jw_close(ClackJsonOut *o, char c) {
+    if (CLACK_UNLIKELY(o->pretty)) { clack_jw_lines(o, &c, 1); return; }
+    *clack_jw_room(o, 1) = c; ++o->to;
+    --o->depth; o->fresh = false;
+}
+/* A name that is known, in quotes, with the brace or the comma before it and the colon: `{"a":` or `,"a":`. */
+static inline void clack_jw_name(ClackJsonOut *o, const char *s, size_t n) {
+    if (CLACK_UNLIKELY(o->pretty)) { clack_jw_lines(o, s, n); return; }
+    clack_jw_raw(o, s, n);
+    o->depth += *s == '{';
+}
 void clack_jw_key(ClackJsonOut *o, ClackString key);
-void clack_jw_close(ClackJsonOut *o, char c);
 void clack_jw_str(ClackJsonOut *o, ClackString s);
 void clack_jw_char(ClackJsonOut *o, uint32_t c);
 void clack_jw_i64(ClackJsonOut *o, int64_t v);
@@ -814,8 +840,24 @@ bool clack_jr_text(ClackJsonIn *in, ClackString *out, const char *expected);
 bool clack_jr_str(ClackJsonIn *in, ClackString *out);
 bool clack_jr_char(ClackJsonIn *in, uint32_t *out);
 bool clack_jr_open(ClackJsonIn *in, char c, const char *expected);
-bool clack_jr_next(ClackJsonIn *in);
+bool clack_jr_more(ClackJsonIn *in);
+/* Whether there is one more in the list. At its end this goes past the bracket. */
+static inline bool clack_jr_next(ClackJsonIn *in) {
+    if (in->fresh || in->n - in->pos < 2 || in->s[in->pos] != ',' || (unsigned char)in->s[in->pos + 1] <= ' ' || in->s[in->pos + 1] == ']') return clack_jr_more(in);
+    ++in->pos; in->list = true;
+    return true;
+}
 bool clack_jr_key(ClackJsonIn *in, ClackString *key);
+/* Whether the next key is this one, `"a":`, written without an escape; then past it. If not, clack_jr_key finds out what there is. */
+static inline bool clack_jr_guess(ClackJsonIn *in, const char *key, size_t n) {
+    size_t at = in->pos;
+    if (in->n - at < n + 2) return false;
+    if (!in->fresh) { if (in->s[at] != ',') return false; ++at; at += in->s[at] == ' '; }
+    if (memcmp(in->s + at, key, n)) return false;
+    in->pos = at + n; in->key_end = in->pos - 1;
+    in->fresh = in->list = false;
+    return true;
+}
 bool clack_jr_skip(ClackJsonIn *in);
 bool clack_jr_aside(ClackJsonIn *in, ClackString *out);
 bool clack_jr_end(ClackJsonIn *in);
@@ -887,6 +929,7 @@ bool clack_fs_create_dir_all(ClackString path, ClackString *err_out);
 bool clack_fs_remove_file(ClackString path, ClackString *err_out);
 bool clack_fs_remove_dir_all(ClackString path, ClackString *err_out);
 ClackVec clack_fs_read_dir(ClackString path, bool *ok_out);
+bool clack_fs_walk(ClackString path, ClackVec *out, ClackString *err_out);
 ClackString clack_fs_failed(const char *what, ClackString path);
 static inline ClackString clack_bytes_text(ClackVec v) { return (ClackString){(char *)v.data, v.len, 0}; }
 bool clack_fs_copy_file(ClackString src, ClackString dst, ClackString *err_out);
@@ -972,6 +1015,7 @@ ClackCmdOutput clack_proc_run_timeout(ClackString program, ClackVec args, ClackS
 ClackCmdOutput clack_proc_run_timeout_stdin(ClackString program, ClackVec args, ClackString cwd, int64_t timeout_ms, ClackString stdin_data);
 ClackString clack_proc_run_batch(ClackString cmds_json, int64_t max_parallel);
 int64_t clack_proc_shell(ClackString cmd);
+ClackCmdOutput clack_proc_sh(ClackString cmd);
 
 /* ---- HTTP / TLS / SSE ---- */
 typedef struct ClackHttpResponse {
@@ -996,6 +1040,8 @@ int64_t clack_http_sse_open(ClackString method, ClackString url,
                             ClackString headers_json, ClackString body,
                             int64_t timeout_ms);
 bool clack_http_sse_next(int64_t handle, ClackString *out);
+bool clack_http_sse_next_event(int64_t handle, ClackString *out_event, ClackString *out_data);
+bool clack_http_sse_next_data(int64_t handle, ClackString *out_data);
 int64_t clack_http_sse_status(int64_t handle);
 ClackString clack_http_sse_headers(int64_t handle);
 ClackString clack_http_sse_error(int64_t handle);
@@ -1138,6 +1184,7 @@ int64_t clack_chan_new(void);
 bool clack_chan_send(int64_t id, ClackString msg);
 bool clack_chan_recv(int64_t id, ClackString *out);
 bool clack_chan_try_recv(int64_t id, ClackString *out);
+bool clack_chan_recv_timeout(int64_t id, int64_t ms, ClackString *out);
 void clack_chan_close(int64_t id);
 void clack_chan_drop(int64_t id);
 
@@ -1150,8 +1197,11 @@ void clack_time_sleep_ms(int64_t ms);
 /* ---- Math ---- */
 double clack_math_clamp(double x, double lo, double hi);
 
-/* ---- Regex (Linear-time NFA Matcher) ---- */
+/* ---- Regex (linear time, no backtracking; the leftmost-longest match) ---- */
 bool clack_regex_is_match(ClackString pattern, ClackString text);
+bool clack_regex_find(ClackString pattern, ClackString text, ClackString *out);
+ClackVec clack_regex_find_all(ClackString pattern, ClackString text);
+bool clack_regex_captures(ClackString pattern, ClackString text, ClackVec *out); /* the whole match, then each group */
 ClackString clack_regex_replace_all(ClackString pattern, ClackString text, ClackString repl);
 
 

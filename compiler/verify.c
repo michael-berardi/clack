@@ -2,8 +2,14 @@
  * assumptions.  Only preconditions and actual control-flow edges refine state.
  * An instruction is safe iff it was proved on EVERY path reaching it. */
 #include "clack.h"
+#include "wasm.h"
 #include <limits.h>
 #include <inttypes.h>
+#ifndef _WIN32
+#include <pthread.h>
+#include <stdatomic.h>
+#include <unistd.h>
+#endif
 
 static bool eq(const char *a,const char *b) { return a && b && !strcmp(a,b); }
 static char *name(Expr *e) {
@@ -11,25 +17,47 @@ static char *name(Expr *e) {
     return e->method_name?e->method_name:e->path_len?e->path_segs[e->path_len-1]:e->str_val;
 }
 static Expr *operand(Expr *e) { return e->rhs?e->rhs:e->lhs; }
-static int64_t min64(int64_t a,int64_t b) { return a<b?a:b; }
-static int64_t max64(int64_t a,int64_t b) { return a>b?a:b; }
-static bool add(int64_t x,int64_t y,int64_t *z) {
-    if ((y>0 && x>INT64_MAX-y)||(y<0 && x<INT64_MIN-y)) return false;
+/* The end of an interval is a mathematical integer, so that a u64 above INT64_MAX is never mistaken for one below zero. A compiler
+ * without 128-bit integers knows nothing of the values of u64 and usize (see `domain`): what it says is less, and as true. */
+#ifdef __SIZEOF_INT128__
+__extension__ typedef __int128 Num;
+#define NUM_MAX ((Num)(((__extension__ (unsigned __int128)1)<<127)-1))
+#define NUM_MIN (-NUM_MAX-1)
+#define U64_KNOWN true
+#else
+typedef int64_t Num;
+#define NUM_MAX INT64_MAX
+#define NUM_MIN INT64_MIN
+#define U64_KNOWN false
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define APART __attribute__((noinline))  /* called from many places: one copy of it is enough */
+#define SELDOM __attribute__((cold,noinline))
+#else
+#define APART
+#define SELDOM
+#endif
+static Num least(Num a,Num b) { return a<b?a:b; }
+static Num most(Num a,Num b) { return a>b?a:b; }
+static bool add(Num x,Num y,Num *z) {
+    if ((y>0 && x>NUM_MAX-y)||(y<0 && x<NUM_MIN-y)) return false;
     *z=x+y; return true;
 }
-static bool sub(int64_t x,int64_t y,int64_t *z) {
-    if ((y<0 && x>INT64_MAX+y)||(y>0 && x<INT64_MIN+y)) return false;
+static bool sub(Num x,Num y,Num *z) {
+    if ((y<0 && x>NUM_MAX+y)||(y>0 && x<NUM_MIN+y)) return false;
     *z=x-y; return true;
 }
-static bool mul(int64_t x,int64_t y,int64_t *z) {
-    if (x>0 && (y>INT64_MAX/x || y<INT64_MIN/x)) return false;
-    if (x<0 && ((y>0 && x<INT64_MIN/y)||(y<0 && x<INT64_MAX/y))) return false;
+APART static bool mul(Num x,Num y,Num *z) {
+    if (x>0 && (y>NUM_MAX/x || y<NUM_MIN/x)) return false;
+    if (x<0 && ((y>0 && x<NUM_MIN/y)||(y<0 && x<NUM_MAX/y))) return false;
     *z=x*y; return true;
 }
+static bool in_form(Num n) { return n>=INT64_MIN && n<=INT64_MAX; }
 /* Affine terms are immutable symbols, not mutable local numbers. Non-affine
  * values still carry intervals. Zero symbol denotes an absent term. */
 typedef struct { int x,y; int64_t c; bool valid; } Form;
-typedef struct { int64_t lo,hi; Form form; bool known,nz,dropped; } Value;
+/* Of a list or a text (see `sized`) this is the length, and only what asks for the length may look at it. */
+typedef struct { Num lo,hi; Form form; bool known,nz,dropped; } Value;
 typedef struct { Form a,b; TokenKind op; } Fact;
 #define MAX_FACTS 64
 /* One block of memory: the values, and then the facts, of which only those that are there are copied. */
@@ -48,9 +76,14 @@ typedef struct {
     Env **headers;
     Env **joined;
     int *visits;
-    int *lent, lent_count;  /* the places that a `&mut` is made of */
+    int *lent, lent_count;  /* the places that a `&mut` is made of, and the `&mut` to lists that are handed on */
+    bool *sized;            /* of each place: whether it is a list or a text, or refers to one */
     int next_symbol,steps;
+    int *name_at,*name_next;
+    unsigned name_mask;
     size_t bytes;
+    const Expr **late;      /* the places `v[i]` that are written to after something that may change v, in the order of their addresses */
+    int late_count,late_cap;
     bool incomplete;
 } Context;
 typedef struct {
@@ -60,39 +93,69 @@ typedef struct {
     Item *callee;
     MirInst *args;
     bool pre,post;
+    bool done;  /* it was worked out already, and did not panic */
 } Eval;
-static Value literal(int64_t n) { return (Value){.lo=n,.hi=n,.known=true,.nz=n!=0,.form={0,0,n,true}}; }
-static Value range(int64_t lo,int64_t hi) { return (Value){.lo=lo,.hi=hi,.known=true,.nz=lo>0||hi<0}; }
+static Value literal(Num n) { bool fine=in_form(n); return (Value){.lo=n,.hi=n,.known=true,.nz=n!=0,.form={0,0,fine?(int64_t)n:0,fine}}; }
+static Value range(Num lo,Num hi) { return (Value){.lo=lo,.hi=hi,.known=true,.nz=lo>0||hi<0}; }
+static int size_bits=64;  /* of usize and isize, for the target; set before any function is looked at */
 static int bits(const char *t) {
     if (!t || (*t!='i' && *t!='u')) return 0;
     if (eq(t+1,"8")) return 8;
     if (eq(t+1,"16")) return 16;
     if (eq(t+1,"32")) return 32;
     if (eq(t+1,"64")) return 64;
+    if (eq(t+1,"size")) return size_bits;
     return 0;
 }
-static Value domain(const char *t) {
+APART static Value domain(const char *t) {
     if (eq(t,"bool")) return range(0,1);
     int w=bits(t);
-    if (!w || (w==64 && *t=='u')) return (Value){0};
+    if (!w || (w==64 && *t=='u' && !U64_KNOWN)) return (Value){0};
+    if (w==64 && *t=='u') return range(0,(Num)UINT64_MAX);
     if (w==64) return range(INT64_MIN,INT64_MAX);
     if (*t=='u') return range(0,(INT64_C(1)<<w)-1);
     int64_t h=INT64_C(1)<<(w-1); return range(-h,h-1);
 }
+/* `Vec`, `String`, `str`, `[T]` and references to them, but not `[T;4]`. */
+APART static bool list_type(const char *t) {
+    while (t && *t=='&') t+=!strncmp(t,"&mut ",5)?5:1;
+    if (!t) return false;
+    if (eq(t,"Vec") || !strncmp(t,"Vec<",4) || eq(t,"String") || eq(t,"str")) return true;
+    if (*t!='[') return false;
+    int deep=0;
+    for (;*t;t++) {
+        if (*t=='[') deep++; else if (*t==']' && !--deep) return !t[1];
+        if (*t==';' && deep==1) return false;
+    }
+    return false;
+}
+static bool place_sized(const MirLocal *v) {
+    if (v->own_list || v->once || v->gate) return false;
+    if (!eq(v->type_name,"_")) return list_type(v->type_name);
+    const TypeExpr *t=v->full;
+    while (t && t->kind==TY_REF) t=t->inner;
+    return t && (t->kind==TY_SLICE || (t->kind==TY_NAMED && (eq(t->name,"Vec") || eq(t->name,"String") || eq(t->name,"str"))));
+}
+static Value place_domain(Context *c,int id) {
+    if (c->sized[id]) return range(0,size_bits==64?INT64_MAX:(INT64_C(1)<<size_bits)-1);
+    return domain(c->f->locals[id].type_name);
+}
 /* Never carry a wide affine identity through an implicit narrowing. */
-static bool fits(Value v,const char *t) {
+APART static bool fits(Value v,const char *t) {
     int w=bits(t);
-    if (!v.known || !w || w==64) return true;
+    if (!v.known || !w) return true;
     Value d=domain(t);
+    if (!d.known) return v.lo>=0;  /* u64 without Num of 128 bits: no end is above INT64_MAX there */
     return v.lo>=d.lo && v.hi<=d.hi;
 }
+static bool narrows(Value v,const char *t) { return !fits(v,t) && bits(t)!=64 && !eq(t,"usize") && !eq(t,"isize"); }
 static bool single(Value a) { return a.known && a.lo==a.hi; }
 static bool nonzero(Value a) { return a.known && (a.nz || a.lo>0 || a.hi<0); }
 static Form form(Value a) { return a.form.valid?a.form:single(a)?literal(a.lo).form:(Form){0}; }
 static bool same(Form a,Form b) {
     return a.valid && b.valid && a.x==b.x && a.y==b.y && a.c==b.c;
 }
-static Form combine(Form a,Form b,bool minus) {
+APART static Form combine(Form a,Form b,bool minus) {
     if (!a.valid || !b.valid) return (Form){0};
     int ids[]={a.x,a.y,minus?-b.x:b.x,minus?-b.y:b.y};
     for (int i=0;i<4;i++) for (int j=i+1;j<4;j++) if (ids[i]==-ids[j]) ids[i]=ids[j]=0;
@@ -101,7 +164,8 @@ static Form combine(Form a,Form b,bool minus) {
         if (!r.x) r.x=ids[i]; else if (!r.y) r.y=ids[i]; else return (Form){0};
     }
     if (r.y && r.y<r.x) { int t=r.x;r.x=r.y;r.y=t; }
-    r.valid=minus?sub(a.c,b.c,&r.c):add(a.c,b.c,&r.c);
+    Num n; r.valid=(minus?sub(a.c,b.c,&n):add(a.c,b.c,&n)) && in_form(n);
+    if (r.valid) r.c=(int64_t)n;
     return r;
 }
 static TokenKind negate(TokenKind op) {
@@ -119,10 +183,10 @@ static TokenKind swap(TokenKind op) {
     default:return op;
     }
 }
-static bool implies(Form a,Form b,TokenKind want,Fact fact) {
+APART static bool implies(Form a,Form b,TokenKind want,Fact fact) {
     Form q=combine(a,b,true), f=combine(fact.a,fact.b,true);
     if (!q.valid || !f.valid || q.x!=f.x || q.y!=f.y) return false;
-    int64_t delta;
+    Num delta;
     if (!sub(q.c,f.c,&delta)) return false;
     switch (fact.op) {
     case TOK_EQEQ: return (want==TOK_EQEQ && delta==0) || (want==TOK_NEQ && delta!=0) ||
@@ -133,7 +197,7 @@ static bool implies(Form a,Form b,TokenKind want,Fact fact) {
     default: return false;
     }
 }
-static bool proves(Env *env,Value a,TokenKind op,Value b) {
+APART static bool proves(Env *env,Value a,TokenKind op,Value b) {
     if (!a.known || !b.known) return false;
     if (op==TOK_GT || op==TOK_GE) return proves(env,b,swap(op),a);
     if (op==TOK_LT && a.hi<b.lo) return true;
@@ -150,29 +214,34 @@ static bool proves(Env *env,Value a,TokenKind op,Value b) {
     }
     return false;
 }
-static void tighten(Env *env,int n,Value a,TokenKind op,Value b) {
+APART static void tighten(Env *env,int n,Value a,TokenKind op,Value b) {
     if (!a.form.valid) return;
     for (int i=0;i<n;i++) {
         Value *v=&env->v[i];
         if (!same(v->form,a.form)) continue;
         if (op==TOK_NEQ && single(b) && !b.lo) v->nz=true;
-        if (op==TOK_EQEQ || op==TOK_LE || op==TOK_LT) v->hi=min64(v->hi,b.hi-(op==TOK_LT && b.hi>INT64_MIN));
-        if (op==TOK_EQEQ || op==TOK_GE || op==TOK_GT) v->lo=max64(v->lo,b.lo+(op==TOK_GT && b.lo<INT64_MAX));
+        if (op==TOK_EQEQ || op==TOK_LE || op==TOK_LT) v->hi=least(v->hi,b.hi-(op==TOK_LT && b.hi>NUM_MIN));
+        if (op==TOK_EQEQ || op==TOK_GE || op==TOK_GT) v->lo=most(v->lo,b.lo+(op==TOK_GT && b.lo<NUM_MAX));
     }
 }
-static bool assume(Context *c,Env *env,Value a,TokenKind op,Value b) {
+APART static void note(Env *env,Value a,TokenKind op,Value b) {
+    if (form(a).valid && form(b).valid && env->count<MAX_FACTS)
+        env->facts[env->count++]=(Fact){form(a),form(b),op};
+}
+APART static bool assume(Context *c,Env *env,Value a,TokenKind op,Value b) {
     if (!a.known || !b.known) return true;
     if (proves(env,a,negate(op),b)) return false;
     tighten(env,c->f->local_count,a,op,b); tighten(env,c->f->local_count,b,swap(op),a);
     if (op==TOK_GT || op==TOK_GE) { Value t=a;a=b;b=t; op=swap(op); }
-    if (form(a).valid && form(b).valid && env->count<MAX_FACTS)
-        env->facts[env->count++]=(Fact){form(a),form(b),op};
+    note(env,a,op,b);
     return true;
 }
-static Value arithmetic(TokenKind op,Value a,Value b,const char *t) {
+/* `done`: this is after the operation, whose check would have ended the program if the result did not fit. */
+APART static Value arithmetic(TokenKind op,Value a,Value b,const char *t,bool done) {
+    if (size_bits==32 && (eq(t,"usize") || eq(t,"isize"))) done=false;  /* the check is one of 64 bits there */
     Value limit=domain(t), r={.known=true};
     if (!a.known || !b.known || !limit.known) return (Value){0};
-    int64_t vals[4];
+    Num vals[4];
     switch (op) {
     case TOK_PLUS: case TOK_MINUS:
         r.form=combine(form(a),form(b),op==TOK_MINUS);
@@ -180,12 +249,13 @@ static Value arithmetic(TokenKind op,Value a,Value b,const char *t) {
         else if (op==TOK_PLUS) {
             if (!add(a.lo,b.lo,&r.lo) || !add(a.hi,b.hi,&r.hi)) return (Value){0};
         } else if (!sub(a.lo,b.hi,&r.lo) || !sub(a.hi,b.lo,&r.hi)) return (Value){0};
+        if (done) { r.lo=most(r.lo,limit.lo); r.hi=least(r.hi,limit.hi); if (r.lo>r.hi) return (Value){0}; }
         break;
     case TOK_STAR:
         if (!mul(a.lo,b.lo,&vals[0]) || !mul(a.lo,b.hi,&vals[1]) ||
             !mul(a.hi,b.lo,&vals[2]) || !mul(a.hi,b.hi,&vals[3])) return (Value){0};
         r.lo=r.hi=vals[0];
-        for (int i=1;i<4;i++) { r.lo=min64(r.lo,vals[i]); r.hi=max64(r.hi,vals[i]); }
+        for (int i=1;i<4;i++) { r.lo=least(r.lo,vals[i]); r.hi=most(r.hi,vals[i]); }
         break;
     case TOK_SLASH: case TOK_PERCENT:
         if (!nonzero(b) || (a.lo<=limit.lo && limit.lo<0 && b.lo<=-1 && b.hi>=-1)) return (Value){0};
@@ -194,13 +264,13 @@ static Value arithmetic(TokenKind op,Value a,Value b,const char *t) {
             r.lo=r.hi=op==TOK_SLASH?a.lo/b.lo:a.lo%b.lo; break;
         }
         if (op==TOK_SLASH && b.lo>0) {
-            int64_t q1=a.lo/b.lo, q2=a.lo/b.hi, q3=a.hi/b.lo, q4=a.hi/b.hi;
-            r.lo=min64(min64(q1,q2),min64(q3,q4));
-            r.hi=max64(max64(q1,q2),max64(q3,q4));
+            Num q1=a.lo/b.lo, q2=a.lo/b.hi, q3=a.hi/b.lo, q4=a.hi/b.hi;
+            r.lo=least(least(q1,q2),least(q3,q4));
+            r.hi=most(most(q1,q2),most(q3,q4));
             break;
         }
         if (op==TOK_PERCENT && b.lo>0 && a.lo>=0) {
-            r.lo=0; r.hi=min64(a.hi, b.hi-1); break;
+            r.lo=0; r.hi=least(a.hi, b.hi-1); break;
         }
         return limit;
     default:return (Value){0};
@@ -208,7 +278,67 @@ static Value arithmetic(TokenKind op,Value a,Value b,const char *t) {
     if (r.lo<limit.lo || r.hi>limit.hi) return (Value){0};
     return r;
 }
+/* `x & K` has no bit that K does not have, and a number that is not below zero only gets smaller when it is shifted down. `done`: the
+ * check of the count is behind us, as in `arithmetic`. */
+APART static Value bitwise(TokenKind op,Value a,Value b,const char *t,bool done) {
+    int w=bits(t);
+    if (!w || !a.known || !b.known) return (Value){0};
+    Value r={0};
+    if (op==TOK_AMP) {
+        if (a.lo<0 && b.lo<0) return r;
+        r=range(0,a.lo<0?b.hi:b.lo<0?a.hi:least(a.hi,b.hi));
+    } else if (op==TOK_SHR && a.lo>=0 && b.lo>=0 && b.hi<w) {
+        if (b.lo<=b.hi) r=range(a.lo>>(int)b.hi,a.hi>>(int)b.lo);
+    } else if (op==TOK_SHR && a.lo>=0 && done) r=range(0,a.hi);
+    return fits(r,t)?r:(Value){0};
+}
+/* The value of `a as T`, where T can say it: then it stays what it is. */
+APART static Value cast(Value a,const char *from,const char *to) {
+    return a.known && bits(from) && bits(to) && fits(a,from) && fits(a,to)?a:(Value){0};
+}
 static Value get(Env *env,int id) { return id<0?(Value){0}:env->v[id]; }
+APART static Value number(Context *c,Env *env,int id) { return id<0 || c->sized[id]?(Value){0}:env->v[id]; }
+static Value length(Context *c,Env *env,int id) { return id<0 || !c->sized[id]?(Value){0}:env->v[id]; }
+static unsigned verify_name_hash(const char *s) { unsigned h=2166136261u; while (*s) h=(h^(unsigned char)*s++)*16777619u; return h^(h>>15); }
+/* Methods of a list or a text that leave its length alone: they take `&self`, or change nothing but the elements. */
+static bool looks_only(const char *n) {
+    static const char *const those[]={"len","is_empty","get","first","last","iter","contains","clone","to_vec","as_slice","as_str","as_bytes","starts_with",
+        "ends_with","chars","bytes","join","to_string","to_owned","binary_search","swap","reverse","sort","sort_unstable","fill",NULL};
+    for (int i=0;n && those[i];i++) if (eq(n,those[i])) return true;
+    return false;
+}
+/* Whether a method of this name may be the program's own, on a list: then nothing is known of what it does. */
+APART static bool own_method(Context *c,const char *n) {
+    for (int i=clack_named(&c->s->methods,n);i>=0;i=c->s->methods.next[i]) {
+        const char *of=c->s->method[i].impl?c->s->method[i].impl->target_type:NULL;
+        size_t len=of?strcspn(of,"<"):0; char base[256];
+        if (!len || len>=sizeof(base)) return true;
+        memcpy(base,of,len); base[len]=0;
+        if (eq(base,"Vec") || eq(base,"String") || eq(base,"str") || clack_named(&c->s->types,base)<0) return true;
+    }
+    return false;
+}
+static bool asks_length(Context *c,Expr *e) {
+    return e && e->kind==EXPR_METHOD_CALL && !e->arg_count && (eq(name(e),"len") || eq(name(e),"is_empty")) && !own_method(c,name(e));
+}
+/* The one place with this name, or -1: never guess across shadowing. */
+static int named(Eval *ev,const char *n) {
+    Context *c=ev->c; int found=-1;
+    for (int i=c->name_at[verify_name_hash(n)&c->name_mask]-1;i>=0;i=c->name_next[i]-1) if (eq(n,c->f->locals[i].name) && !ev->env->v[i].dropped) {
+        if (found>=0) return -2;
+        found=i;
+    }
+    return found;
+}
+static Value length_of(Eval *ev,Expr *e) {
+    Context *c=ev->c;
+    while (e && e->kind==EXPR_BLOCK && !e->stmt_count) e=e->tail_expr;
+    if (!e || e->kind!=EXPR_IDENT || e->path_len>=2 || e->names_item || !name(e) || ev->post) return (Value){0};
+    if (!ev->pre && !ev->callee) return length(c,ev->env,named(ev,name(e)));
+    Item *fn=ev->callee?ev->callee:c->f->ast_item;
+    for (int i=0;i<fn->param_count;i++) if (eq(fn->params[i].name,name(e))) return length(c,ev->env,ev->callee?ev->args[i].src1:i);
+    return (Value){0};
+}
 static Value resolve(Eval *ev,char *n) {
     if (!n) return (Value){0};
     MirFunc *f=ev->c->f;
@@ -219,21 +349,17 @@ static Value resolve(Eval *ev,char *n) {
         bool result=ev->post && eq(n,"result");
         for (int i=0;i<fn->param_count;i++) if (eq(fn->params[i].name,n)) {
             if (result) return (Value){0}; /* ambiguous */
-            Value v=get(ev->env,ev->callee?ev->args[i].src1:i);
+            Value v=number(ev->c,ev->env,ev->callee?ev->args[i].src1:i);
             TypeExpr *t=fn->params[i].type;
             return fits(v,t?t->name:NULL)?v:(Value){0};
         }
         if (result) {
-            Value v=get(ev->env,ev->result);
+            Value v=number(ev->c,ev->env,ev->result);
             return fits(v,fn->ret_type?fn->ret_type->name:NULL)?v:(Value){0};
         }
     } else {
-        int found=-1;
-        for (int i=0;i<f->local_count;i++) if (eq(n,f->locals[i].name) && !ev->env->v[i].dropped) {
-            if (found>=0) return (Value){0}; /* never guess across shadowing */
-            found=i;
-        }
-        if (found>=0) return get(ev->env,found);
+        int found=named(ev,n);
+        if (found!=-1) return number(ev->c,ev->env,found);
     }
     if (ev->c->s->module_count==1) for (int i=0;i<ev->c->s->const_count;i++) {
         Item *c=ev->c->s->all_consts[i];
@@ -264,7 +390,7 @@ static bool pure_cond(Expr *e) {
     case EXPR_UNARY: return !e->is_mut_ref && pure_cond(operand(e));
     case EXPR_BINARY: return pure_cond(e->lhs) && pure_cond(e->rhs);
     case EXPR_FIELD: case EXPR_CAST: return pure_cond(e->lhs?e->lhs:e->callee);
-    case EXPR_METHOD_CALL: return eq(name(e),"len") && e->arg_count==0 && pure_cond(e->callee?e->callee:e->lhs);
+    case EXPR_METHOD_CALL: return (eq(name(e),"len") || eq(name(e),"is_empty")) && e->arg_count==0 && pure_cond(e->callee?e->callee:e->lhs);
     default: return false;
     }
 }
@@ -285,14 +411,19 @@ static Value eval(Eval *ev,Expr *e) {
     case EXPR_BOOL:return literal(e->bool_val);
     case EXPR_IDENT:return e->path_len<2 && !e->names_item?resolve(ev,name(e)):resolve_const(ev,name(e));
     case EXPR_BLOCK: if (!e->stmt_count) return eval(ev,e->tail_expr); break;
-    case EXPR_METHOD_CALL: if (eq(name(e),"len")) {
+    case EXPR_METHOD_CALL: if (eq(name(e),"len") && !e->arg_count) {
         Expr *r=e->callee?e->callee:e->lhs;
         int64_t n=array_size(r?r->resolved_type:NULL);
         if (n>=0) return literal(n);
+        if (asks_length(ev->c,e)) return length_of(ev,r);
     } break;
+    case EXPR_CAST: {
+        Expr *of=e->callee?e->callee:operand(e);
+        return of && e->resolved_type?cast(eval(ev,of),of->resolved_type,e->resolved_type):(Value){0};
+    }
     case EXPR_UNARY: {
         Value a=eval(ev,operand(e));
-        if (e->op==TOK_MINUS) return arithmetic(TOK_MINUS,literal(0),a,e->resolved_type);
+        if (e->op==TOK_MINUS) return arithmetic(TOK_MINUS,literal(0),a,e->resolved_type,false);
         if (e->op==TOK_BANG && single(a) && eq(e->resolved_type,"bool")) return literal(!a.lo);
         break;
     }
@@ -304,7 +435,8 @@ static Value eval(Eval *ev,Expr *e) {
         } else if (negate(e->op)!=TOK_EOF) {
             if (proves(ev->env,a,e->op,b)) return literal(1);
             if (proves(ev->env,a,negate(e->op),b)) return literal(0);
-        } else return arithmetic(e->op,a,b,e->resolved_type);
+        } else if (e->op==TOK_AMP || e->op==TOK_SHR) return bitwise(e->op,a,b,e->resolved_type,ev->done);
+        else return arithmetic(e->op,a,b,e->resolved_type,ev->done);
         break;
     }
     default: break;
@@ -321,6 +453,8 @@ static bool refine(Eval *ev,Expr *e,bool truth) {
         if (negate(e->op)!=TOK_EOF)
             return assume(ev->c,ev->env,eval(ev,e->lhs),truth?e->op:negate(e->op),eval(ev,e->rhs));
     }
+    if (e->kind==EXPR_METHOD_CALL && eq(name(e),"is_empty") && asks_length(ev->c,e))
+        return assume(ev->c,ev->env,length_of(ev,e->callee?e->callee:e->lhs),truth?TOK_EQEQ:TOK_GT,literal(0));
     if (e->kind==EXPR_IDENT && eq(e->resolved_type,"bool"))
         return assume(ev->c,ev->env,resolve(ev,name(e)),TOK_EQEQ,literal(truth));
     return true;
@@ -339,7 +473,7 @@ static const char *operator_name(TokenKind op) {
     default:return "?";
     }
 }
-static void describe(StrBuf *s,Expr *e) {
+SELDOM static void describe(StrBuf *s,Expr *e) {
     if (!e) { sb_push_str(s,"<MIR>"); return; }
     switch (e->kind) {
     case EXPR_INT: sb_printf(s,"%" PRId64,e->int_val); break;
@@ -353,7 +487,7 @@ static void describe(StrBuf *s,Expr *e) {
     default: sb_push_str(s,name(e)?name(e):"<expression>"); break;
     }
 }
-static void query(Context *c,Check *test,MirInst *in,char *kind,Expr *expr,bool ok,bool runtime) {
+APART static void query(Context *c,Check *test,MirInst *in,char *kind,Expr *expr,bool ok,bool runtime) {
     VerifyReport *r=c->report;
     ObligStatus status=ok?OBLIG_PROVED:runtime?OBLIG_RUNTIME_CHECKED:OBLIG_UNPROVED;
     int offset=test->queries++;
@@ -376,8 +510,8 @@ static void query(Context *c,Check *test,MirInst *in,char *kind,Expr *expr,bool 
     }
     test->safe &= ok;
 }
-static Value fresh(Context *c,int id) {
-    Value v=domain(c->f->locals[id].type_name);
+APART static Value fresh(Context *c,int id) {
+    Value v=place_domain(c,id);
     if (v.known) v.form=(Form){.valid=true,.x=++c->next_symbol};
     return v;
 }
@@ -415,6 +549,165 @@ static void calls(Context *c,Env *env,Check *test,MirInst *in,int position) {
      * call must not preserve numeric facts about address-taken variables. */
     for (int i=0;i<c->lent_count;i++) env->v[c->lent[i]]=fresh(c,c->lent[i]);
 }
+/* ---- the length of a list ----
+ * It is a symbol of its own until something may change it, and then another one: what was known of the old one stays true, and says nothing
+ * of the new one. Every instruction that names a list does so, but for the few listed here that are known not to. */
+APART static void forget(Context *c,Env *env,int id) { if (id>=0 && c->sized[id]) env->v[id]=fresh(c,id); }
+APART static void forget_lent(Context *c,Env *env,int but) {
+    for (int i=0;i<c->lent_count;i++) if (c->lent[i]!=but) env->v[c->lent[i]]=fresh(c,c->lent[i]);
+}
+/* The call whose argument the instruction at `pos` is. */
+APART static MirInst *call_of(const MirBlock *b,int pos) {
+    for (int i=pos+1;i<b->inst_count;i++) {
+        MirInst *in=&b->insts[i];
+        if (in->op==MIR_CALL || in->op==MIR_FFI_CALL) return in->int_val>0 && i-in->int_val<=pos?in:NULL;
+        if (!eq(in->str_val,"arg")) return NULL;
+    }
+    return NULL;
+}
+/* A method of the library on a list, which is its first argument, that leaves the length alone. */
+static bool keeps_length(Context *c,const MirInst *call) {
+    Expr *e=call?call->expr_ref:NULL;
+    return call && call->op==MIR_CALL && e && e->kind==EXPR_METHOD_CALL && eq(call->str_val,name(e)) && looks_only(call->str_val) && !own_method(c,call->str_val);
+}
+/* `v[i] = x` and `v[i][j] = x`, and the variable they start from: an element gets another value, and nothing else does. */
+APART static Expr *element_store(Expr *e) {
+    Expr *to=e && e->kind==EXPR_ASSIGN?e->lhs:NULL;
+    if (!to || to->kind!=EXPR_INDEX) return NULL;
+    while (to && to->kind==EXPR_INDEX) { if (!to->rhs || to->rhs->kind==EXPR_RANGE) return NULL; to=to->lhs; }
+    return to && to->kind==EXPR_IDENT && to->path_len<2 && !to->names_item?to:NULL;
+}
+static void touch(Context *c,Env *env,const MirBlock *b,int pos) {
+    const MirInst *in=&b->insts[pos];
+    int x=in->src1,y=in->src2;
+    if (in->bin_op==TOK_MUT && !(in->op==MIR_NOP && eq(in->str_val,"store"))) forget(c,env,x);
+    switch (in->op) {
+    case MIR_CONST_INT: case MIR_CONST_FLOAT: case MIR_CONST_BOOL: case MIR_CONST_STR: case MIR_ASSIGN:
+    case MIR_BINOP: case MIR_UNOP: case MIR_INDEX: case MIR_BORROW_SHARED:
+    case MIR_REQUIRE: case MIR_ENSURE: case MIR_PROVE: case MIR_INVARIANT: return;
+    case MIR_MOVE: if (eq(in->str_val,"arg") && call_of(b,pos)) return; break;  /* the call says what becomes of it */
+    case MIR_CALL: case MIR_FFI_CALL:
+        for (int i=pos-1;i>=0 && i>=pos-in->int_val;i--) if (i>pos-in->int_val || !keeps_length(c,in)) forget(c,env,b->insts[i].src1);
+        return;  /* what is lent is forgotten where the call itself is looked at */
+    case MIR_NOP:
+        if (eq(in->str_val,"has_next") && y>=0) return;  /* of a range: two numbers */
+        if (!in->str_val || eq(in->str_val,"range_elem") || eq(in->str_val,"loop_head") || eq(in->str_val,"ended") || eq(in->str_val,"past")) break;
+        if (eq(in->str_val,"arg")) { if (call_of(b,pos)) return; break; }
+        if (eq(in->str_val,"store")) { bool element=element_store(in->expr_ref)!=NULL; forget_lent(c,env,element?x:-1); if (element) return; break; }
+        forget_lent(c,env,-1); break;
+    default: break;
+    }
+    forget(c,env,x); forget(c,env,y);
+}
+/* ---- `v[i] = x` ----
+ * The index is looked at before x is worked out, and compared with the length that v has after that. Where x may change a list, what is known
+ * of the length before says nothing: `v[2] = { v.clear(); 7 }`. So only what surely changes none keeps the proof. */
+/* A number, a text, or a list of those: to copy, compare or drop one runs nothing of the program's own. */
+static bool plain_type(const char *t) {
+    while (t && *t=='&') t+=!strncmp(t,"&mut ",5)?5:1;
+    while (t && !strncmp(t,"Vec<",4)) t+=4;
+    if (!t) return false;
+    static const char *const those[]={"i8","i16","i32","i64","i128","isize","u8","u16","u32","u64","u128","usize","f32","f64","bool","char","String","str","()",NULL};
+    size_t n=strcspn(t,">");
+    for (int i=0;those[i];i++) if (strlen(those[i])==n && !strncmp(t,those[i],n)) return true;
+    return false;
+}
+static bool plain(const Expr *e) {
+    if (!e) return false;
+    if (e->kind==EXPR_INT || e->kind==EXPR_FLOAT || plain_type(e->resolved_type)) return true;
+    const TypeExpr *t=eq(e->resolved_type,"_")?e->full?e->full:e->known:NULL;  /* `let x = v[i];`: found out after the type checker */
+    while (t && t->kind==TY_REF) t=t->inner;
+    return t && t->kind==TY_NAMED && !t->arg_count && plain_type(t->name);
+}
+static bool changes_no_list(Context *c,Expr *e);
+/* A place that is read where it is: nothing is moved out of a temporary value, which would be dropped. */
+static bool reads_place(Context *c,Expr *e) {
+    if (!e || e->awaited || e->stop_scope) return false;
+    if (e->kind==EXPR_IDENT) return true;
+    if (e->kind==EXPR_FIELD) return reads_place(c,e->lhs?e->lhs:e->callee);
+    if (e->kind==EXPR_UNARY && e->op==TOK_STAR) return operand(e) && operand(e)->resolved_type && *operand(e)->resolved_type=='&' && reads_place(c,operand(e));
+    if (e->kind!=EXPR_INDEX || !e->lhs) return false;
+    const char *t=e->lhs->resolved_type;
+    while (t && *t=='&') t+=!strncmp(t,"&mut ",5)?5:1;
+    return t && (*t=='[' || list_type(t)) && reads_place(c,e->lhs) && changes_no_list(c,e->rhs);
+}
+static bool changes_no_list(Context *c,Expr *e) {
+    if (!e) return true;
+    if (e->awaited || e->stop_scope) return false;
+    const char *t=e->resolved_type;
+    switch (e->kind) {
+    case EXPR_INT: case EXPR_FLOAT: case EXPR_BOOL: case EXPR_CHAR: case EXPR_STR: case EXPR_PATH: return true;
+    case EXPR_IDENT: return t && strncmp(t,"&mut ",5);  /* one that is handed on may be written through */
+    case EXPR_FIELD: case EXPR_INDEX: return t && strncmp(t,"&mut ",5) && reads_place(c,e);
+    case EXPR_CAST: return changes_no_list(c,e->callee?e->callee:operand(e));
+    case EXPR_UNARY:
+        if (e->op==TOK_STAR) return reads_place(c,e);
+        if (e->op==TOK_AMP) return !e->is_mut_ref && changes_no_list(c,operand(e));
+        return plain(operand(e)) && changes_no_list(c,operand(e));
+    case EXPR_BINARY: return plain(e->lhs) && plain(e->rhs) && changes_no_list(c,e->lhs) && changes_no_list(c,e->rhs);
+    case EXPR_RANGE: return changes_no_list(c,e->lhs) && changes_no_list(c,e->rhs);
+    case EXPR_IF: return changes_no_list(c,e->cond) && changes_no_list(c,e->then_branch) && changes_no_list(c,e->else_branch);
+    case EXPR_BLOCK:
+        for (int i=0;i<e->stmt_count;i++) {
+            Stmt *s=e->stmts[i]; Expr *x=s->kind==STMT_LET?s->let_init:s->kind==STMT_EXPR?s->expr:NULL;
+            if (!plain(x) || !changes_no_list(c,x)) return false;
+        }
+        return changes_no_list(c,e->tail_expr);
+    case EXPR_MATCH: {
+        Expr *on=e->cond?e->cond:e->lhs;
+        if (!plain(on) || !changes_no_list(c,e->cond) || !changes_no_list(c,e->lhs) || e->rhs) return false;
+        for (int i=0;i<e->arm_count;i++) if (!changes_no_list(c,e->arms[i].guard) || !changes_no_list(c,e->arms[i].body)) return false;
+        return true;
+    }
+    case EXPR_TUPLE: case EXPR_ARRAY_LIT: case EXPR_ARRAY_REPEAT: case EXPR_STRUCT_LIT:
+        if (e->tail_expr || (e->kind==EXPR_STRUCT_LIT && (e->lhs || e->rhs))) return false;
+        for (int i=0;i<e->arg_count;i++) if (!changes_no_list(c,e->args[i])) return false;
+        for (int i=0;i<e->field_count;i++) if (!e->fields[i].value || !changes_no_list(c,e->fields[i].value)) return false;
+        return changes_no_list(c,e->lhs) && changes_no_list(c,e->rhs);
+    case EXPR_METHOD_CALL: {
+        Expr *on=e->callee?e->callee:e->lhs; const char *n=name(e);
+        if (!on || !n || own_method(c,n)) return false;
+        if (asks_length(c,e) && list_type(on->resolved_type)) return reads_place(c,on);
+        const char *of=on->resolved_type;
+        while (of && *of=='&') of+=!strncmp(of,"&mut ",5)?5:1;
+        bool list=list_type(of);
+        static const char *const reads[]={"clone","contains","to_string","to_vec","to_owned","starts_with","ends_with",NULL};
+        bool ok=!list; for (int i=0;reads[i];i++) ok|=eq(n,reads[i]);
+        if (!ok || !plain_type(of) || !(list?reads_place(c,on):changes_no_list(c,on))) return false;
+        if (clack_named(&c->s->methods,n)>=0 && !bits(of) && !eq(of,"f64") && !eq(of,"f32") && !list) return false;
+        for (int i=0;i<e->arg_count;i++) if (!plain(e->args[i]) || !changes_no_list(c,e->args[i])) return false;
+        return true;
+    }
+    case EXPR_MACRO_CALL:
+        if (!eq(name(e),"vec") && !eq(name(e),"vec!")) return false;
+        for (int i=0;i<e->arg_count;i++) if (!changes_no_list(c,e->args[i])) return false;
+        return true;
+    default: return false;  /* any other call, an assignment, a loop, a closure, `unsafe` */
+    }
+}
+static int by_address(const void *a,const void *b) { uintptr_t x=(uintptr_t)*(const Expr *const *)a,y=(uintptr_t)*(const Expr *const *)b; return (x>y)-(x<y); }
+static void find_late(Context *c) {
+    const Expr *last=NULL;
+    for (int i=0;i<c->f->block_count;i++) for (int j=0;j<c->f->blocks[i].inst_count;j++) {
+        Expr *e=c->f->blocks[i].insts[j].expr_ref;
+        if (!e || e==last || e->kind!=EXPR_ASSIGN) continue;
+        last=e;
+        Expr *to=e->lhs; while (to && to->kind!=EXPR_INDEX && to->kind!=EXPR_IDENT) to=to->callee?to->callee:operand(to);
+        if (!to || to->kind!=EXPR_INDEX || changes_no_list(c,e->rhs)) continue;
+        /* All that the place is a part of: `v[0].x[1]` needs v to have a first one, too. */
+        for (to=e->lhs;to;to=to->kind==EXPR_INDEX?to->lhs:to->callee?to->callee:operand(to)) if (to->kind==EXPR_INDEX) {
+            if (c->late_count==c->late_cap) {
+                int cap=c->late_cap?2*c->late_cap:16;
+                const Expr **more=arena_alloc(c->arena,sizeof(*more)*(size_t)cap);
+                if (c->late_count) memcpy(more,c->late,sizeof(*more)*(size_t)c->late_count);
+                c->late=more; c->late_cap=cap;
+            }
+            c->late[c->late_count++]=to;
+        }
+    }
+    if (c->late_count>1) qsort(c->late,(size_t)c->late_count,sizeof(*c->late),by_address);
+}
+static bool is_late(const Context *c,const Expr *e) { return c->late_count && bsearch(&e,c->late,(size_t)c->late_count,sizeof(*c->late),by_address); }
 static void execute(Context *c,Env *env,int b,int pos) {
     MirInst *in=&c->f->blocks[b].insts[pos];
     Check *test=&c->checks[b][pos];
@@ -422,16 +715,22 @@ static void execute(Context *c,Env *env,int b,int pos) {
     test->visited=true; test->queries=0;
     int x=in->src1,y=in->src2,z=in->dst;
     const char *t=z>=0?c->f->locals[z].type_name:NULL;
-    Value a=get(env,x),v=get(env,y),r={0};
+    Value a=number(c,env,x),v=number(c,env,y),len=length(c,env,x),r={0};
+    bool below=false;  /* the result is less than the second operand */
     Eval ev={.c=c,.env=env,.result=x,.pre=in->op==MIR_REQUIRE,.post=in->op==MIR_ENSURE};
     Expr *expr=in->expr_ref;
     TokenKind op=in->bin_op;
+    bool call=in->op==MIR_CALL || in->op==MIR_FFI_CALL;
+    if (!call) touch(c,env,&c->f->blocks[b],pos);
     switch (in->op) {
     case MIR_CONST_BOOL: case MIR_CONST_INT:
         if (in->op==MIR_CONST_BOOL || (t && *t!='u') || in->int_val>=0 ||
             (bits(t)>0 && bits(t)<64)) r=literal(in->int_val);
         break;
-    case MIR_ASSIGN: case MIR_MOVE: r=a; break;
+    case MIR_ASSIGN: case MIR_MOVE: r=z>=0 && c->sized[z]?len:a; break;
+    case MIR_BORROW_SHARED:  /* `&v`: v stays as it is for as long as that is used */
+        if (z>=0 && c->sized[z] && expr && expr->kind==EXPR_UNARY && operand(expr) && operand(expr)->kind==EXPR_IDENT && !in->part) r=len;
+        break;
     case MIR_REQUIRE:
         /* Function preconditions are premises, not successful proof queries.
          * Callers must establish them; an inconsistent premise gives no proof. */
@@ -442,9 +741,10 @@ static void execute(Context *c,Env *env,int b,int pos) {
         break;
     case MIR_UNOP:
         if (op==TOK_MINUS && !eq(t,"f32") && !eq(t,"f64")) {
-            r=arithmetic(TOK_MINUS,literal(0),a,t);
+            r=arithmetic(TOK_MINUS,literal(0),a,t,false);
             query(c,test,in,"overflow",expr,r.known,true);
         } else if (op==TOK_BANG && eq(t,"bool") && single(a)) r=literal(!a.lo);
+        else if (expr && expr->kind==EXPR_CAST && x>=0) r=cast(a,c->f->locals[x].type_name,t);
         break;
     case MIR_BINOP:
         test->u32_div &= (op==TOK_SLASH || op==TOK_PERCENT) && eq(t,"i64") &&
@@ -458,19 +758,30 @@ static void execute(Context *c,Env *env,int b,int pos) {
         if (eq(t,"f32") || eq(t,"f64")) break;
         if (op==TOK_SHL || op==TOK_SHR) {
             query(c,test,in,"shift",expr,v.known && v.lo>=0 && v.hi<bits(t),true);
+            if (op==TOK_SHR) r=bitwise(op,a,v,t,true);
         } else if (op==TOK_PLUS || op==TOK_MINUS || op==TOK_STAR || op==TOK_SLASH || op==TOK_PERCENT) {
             if (op==TOK_SLASH || op==TOK_PERCENT)
                 query(c,test,in,"div_zero",expr,proves(env,v,TOK_NEQ,literal(0)),true);
-            r=arithmetic(op,a,v,t);
+            r=arithmetic(op,a,v,t,false);
             query(c,test,in,"overflow",expr,r.known,true);
-        }
+            if (!r.known && (op==TOK_PLUS || op==TOK_MINUS)) r=arithmetic(op,a,v,t,true);
+            below=op==TOK_PERCENT && a.known && a.lo>=0 && v.known && v.lo>=0 && !single(v);
+        } else if (op==TOK_AMP) r=bitwise(op,a,v,t,true);
         break;
     case MIR_INDEX: {
         int64_t size=x>=0?array_size(c->f->locals[x].type_name):-1;
-        query(c,test,in,"bounds",expr,size>=0 && v.known && v.lo>=0 && v.hi<size,true);
+        bool ok=size>=0 && v.known && v.lo>=0 && v.hi<size;
+        if (len.known && y>=0 && bits(c->f->locals[y].type_name) && expr && expr->kind==EXPR_INDEX && expr->rhs && expr->rhs->kind!=EXPR_RANGE)
+            ok=proves(env,literal(0),TOK_LE,v) && proves(env,v,TOK_LT,len);
+        query(c,test,in,"bounds",expr,ok && !is_late(c,expr),true);
         break;
     }
-    case MIR_CALL: case MIR_FFI_CALL: calls(c,env,test,in,pos); break;
+    case MIR_CALL: case MIR_FFI_CALL:
+        if (in->op==MIR_CALL && in->int_val==1 && pos && asks_length(c,expr) && eq(in->str_val,name(expr)) && in[-1].src1>=0 && c->sized[in[-1].src1]) {
+            if (eq(in->str_val,"len")) r=length(c,env,in[-1].src1);  /* it asks for nothing, and changes nothing */
+        } else calls(c,env,test,in,pos);
+        touch(c,env,&c->f->blocks[b],pos);
+        break;
     case MIR_DROP:
         if (x>=0 && eq(in->str_val,"scope_end")) {
             env->v[x]=(Value){.dropped=true};
@@ -486,22 +797,26 @@ static void execute(Context *c,Env *env,int b,int pos) {
     default: break;
     }
     if (z>=0) {
-        if (expr && expr->kind==EXPR_ASSIGN && expr->lhs && expr->lhs->kind!=EXPR_IDENT) {
+        Expr *of=element_store(expr);
+        if (of) { int but=named(&ev,name(of)); forget_lent(c,env,but); }
+        else if (expr && expr->kind==EXPR_ASSIGN && expr->lhs && expr->lhs->kind!=EXPR_IDENT) {
             for (int i=0;i<c->f->local_count;i++) if (c->f->locals[i].name[0]!='%') env->v[i]=fresh(c,i);
         }
         if (!fits(r,t)) {
-            query(c,test,in,"narrowing",expr,false,false);
+            if (narrows(r,t)) query(c,test,in,"narrowing",expr,false,false);
             r=(Value){0};
         }
         if (!r.known) r=fresh(c,z);
         else if (!r.form.valid && !single(r)) r.form=(Form){.valid=true,.x=++c->next_symbol};
         env->v[z]=r;
+        if (below && r.known) note(env,r,TOK_LT,v);  /* what is divided by is not 0 any more: that was checked */
+        if (in->op==MIR_ASSIGN && c->sized[z] && x>=0 && c->sized[x] && !strncmp(c->f->locals[x].type_name,"&mut ",5)) forget(c,env,x);
     }
 }
 /* At a loop backedge widen only the places written on a cycle. Invariant
  * intervals may be retained if they are closed under every backedge; all
  * other endpoints widen to the underlying machine bounds. */
-static Env *copy_env(Context *c,Env *env) {
+APART static Env *copy_env(Context *c,Env *env) {
     Env *r=malloc(c->bytes);
     if (!r) { c->incomplete=true; return NULL; }
     size_t values=sizeof(Env)+sizeof(Value)*(size_t)c->f->local_count;
@@ -518,7 +833,7 @@ static bool widen(Context *c,Env *entry,Env *in) {
         if (v.dropped && !old.dropped) { changed=true; entry->v[i].dropped=true; }
         if (!old.known && !v.known) continue;
         if (old.known && v.known && same(form(old),form(v)) && old.lo<=v.lo && old.hi>=v.hi && (!old.nz || nonzero(v))) continue;
-        Value r=domain(c->f->locals[i].type_name);
+        Value r=place_domain(c,i);
         if (old.known && v.known && r.known) {
             if (v.lo>=old.lo) r.lo=old.lo;
             if (v.hi<=old.hi) r.hi=old.hi;
@@ -531,9 +846,10 @@ static bool widen(Context *c,Env *entry,Env *in) {
     return changed;
 }
 /* Summarize a two-block counting loop without widening its reductions to
- * INT64_MAX. Accept only straight-line, side-effect-free i64 arithmetic and
+ * INT64_MAX. Accept only straight-line, side-effect-free 64-bit arithmetic and
  * exactly one self-add per modified place. A call, aliasing store, branch,
  * second write or unknown bound sends the whole loop to normal widening. */
+static bool wide(const char *t) { return eq(t,"i64") || ((eq(t,"u64") || eq(t,"usize") || eq(t,"isize")) && bits(t)==64 && domain(t).known); }
 static bool counted_loop(Context *c,int id,Env *entry) {
     MirFunc *f=c->f;
     MirBlock *head=&f->blocks[id];
@@ -541,7 +857,7 @@ static bool counted_loop(Context *c,int id,Env *entry) {
     MirInst *load=&head->insts[1], *bound=load+1, *cmp=load+2;
     int counter=load->src1;
     if (load->op!=MIR_ASSIGN || counter<0 || !f->locals[counter].is_mut ||
-        !eq(f->locals[counter].type_name,"i64") || cmp->op!=MIR_BINOP || cmp->bin_op!=TOK_LT ||
+        !wide(f->locals[counter].type_name) || cmp->op!=MIR_BINOP || cmp->bin_op!=TOK_LT ||
         cmp->src1!=load->dst || cmp->src2!=bound->dst || cmp->dst!=head->cond_local ||
         (bound->op!=MIR_CONST_INT && !(bound->op==MIR_NOP && bound->src1<0)) ||
         !bound->expr_ref || (bound->expr_ref->kind!=EXPR_INT && bound->expr_ref->kind!=EXPR_IDENT)) return false;
@@ -562,12 +878,13 @@ static bool counted_loop(Context *c,int id,Env *entry) {
     for (int j=0;j<body->inst_count;j++) {
         MirInst *in=&body->insts[j];
         int z=in->dst;
-        if (z<0 || !eq(f->locals[z].type_name,"i64")) goto done;
-        Value a=get(iter,in->src1), b=get(iter,in->src2), r;
-        if (in->op==MIR_CONST_INT) r=literal(in->int_val);
-        else if (in->op==MIR_ASSIGN) r=a;
-        else if (in->op==MIR_UNOP && in->bin_op==TOK_MINUS) r=arithmetic(TOK_MINUS,literal(0),a,"i64");
-        else if (in->op==MIR_BINOP) r=arithmetic(in->bin_op,a,b,"i64");
+        const char *t=z<0?NULL:f->locals[z].type_name;
+        if (!wide(t)) goto done;
+        Value a=number(c,iter,in->src1), b=number(c,iter,in->src2), r;
+        if (in->op==MIR_CONST_INT) { r=literal(in->int_val); if (!fits(r,t)) goto done; }
+        else if (in->op==MIR_ASSIGN) r=fits(a,t)?a:(Value){0};
+        else if (in->op==MIR_UNOP && in->bin_op==TOK_MINUS) r=arithmetic(TOK_MINUS,literal(0),a,t,false);
+        else if (in->op==MIR_BINOP) r=arithmetic(in->bin_op,a,b,t,false);
         else goto done;
         if (f->locals[z].name[0]=='%') { iter->v[z]=r; continue; }
         Value init=get(entry,z);
@@ -594,8 +911,8 @@ static bool counted_loop(Context *c,int id,Env *entry) {
                 delta.lo < -1000000 || delta.hi>1000000) goto done;
             /* At most limit iterations. Both products are <= 2e15 in
              * magnitude, so computing the bounds cannot itself overflow. */
-            summary->v[z]=range(init.lo+limit.lo*min64(0,delta.lo),
-                                init.hi+limit.lo*max64(0,delta.hi));
+            summary->v[z]=range(init.lo+limit.lo*least(0,delta.lo),
+                                init.hi+limit.lo*most(0,delta.hi));
         }
     }
     if (!summary->v[counter].known) goto done;
@@ -644,7 +961,7 @@ static void walk(Context *c,int id,Env *input,int depth,bool own) {
         env->v[i].form=(Form){.valid=true,.x=++c->next_symbol};
     for (int i=0;i<b->inst_count;i++) execute(c,env,id,i);
     TypeExpr *ret=c->f->ast_item->ret_type;
-    if (b->term==TERM_RETURN && ret && !fits(get(env,b->ret_local),ret->name)) {
+    if (b->term==TERM_RETURN && ret && narrows(number(c,env,b->ret_local),ret->name)) {
         Check *check=&c->checks[id][b->inst_count];
         check->queries=0;
         MirInst in={.span=c->f->ast_item->span};
@@ -657,7 +974,7 @@ static void walk(Context *c,int id,Env *input,int depth,bool own) {
             bool truth=i==0;
             if (single(cond) && (cond.lo!=0)!=truth) continue;
             Env *child=i?env:copy_env(c,env); if (!child) break;  /* the second way needs no copy */
-            Eval ev={.c=c,.env=child,.result=-1};
+            Eval ev={.c=c,.env=child,.result=-1,.done=true};
             if (!pure_cond(b->cond_expr) || refine(&ev,b->cond_expr,truth)) {
                 if (counted && truth) {
                     /* One abstract iteration covers every visit. Discharge
@@ -678,12 +995,32 @@ static void verify_function(Context *c) {
     c->headers=arena_alloc(c->arena,sizeof(Env*)*(1+f->block_count));
     c->joined=arena_alloc(c->arena,sizeof(Env*)*(1+f->block_count));
     c->visits=arena_alloc(c->arena,sizeof(int)*(1+f->block_count));
+    unsigned ncap=16; while (ncap<2u*(unsigned)f->local_count) ncap*=2;
+    c->name_mask=ncap-1;
+    c->name_at=arena_alloc(c->arena,sizeof(int)*ncap); memset(c->name_at,0,sizeof(int)*ncap);
+    c->name_next=arena_alloc(c->arena,sizeof(int)*(size_t)(f->local_count+1));
     int start=c->report->count;
     c->lent=arena_alloc(c->arena,sizeof(int)*(size_t)(f->local_count+1));
     bool *lent=arena_alloc(c->arena,(size_t)f->local_count+1); memset(lent,0,(size_t)f->local_count+1);
+    bool *used=arena_alloc(c->arena,(size_t)f->local_count+1); memset(used,0,(size_t)f->local_count+1);
+    c->sized=arena_alloc(c->arena,(size_t)f->local_count+1); memset(c->sized,0,(size_t)f->local_count+1);
+    bool raw=f->unsafe_count>0;
+    for (int i=0;i<f->block_count;i++) for (int j=0;j<f->blocks[i].inst_count;j++) raw|=f->blocks[i].insts[j].op==MIR_UNSAFE_MARK;
+    for (int i=0;i<f->local_count;i++) { used[i]=f->locals[i].is_param; c->sized[i]=!raw && place_sized(&f->locals[i]); }
     for (int i=0;i<f->block_count;i++) for (int j=0;j<f->blocks[i].inst_count;j++) {
         const MirInst *in=&f->blocks[i].insts[j];
-        if (in->op==MIR_BORROW_MUT && in->src1>=0 && !lent[in->src1]) { lent[in->src1]=true; c->lent[c->lent_count++]=in->src1; }
+        int x=in->src1;
+        if (x>=0) used[x]=true;
+        if (in->src2>=0) used[in->src2]=true;
+        if (in->dst>=0) used[in->dst]=true;
+        bool on=x>=0 && c->sized[x] && !strncmp(f->locals[x].type_name,"&mut ",5) && (in->op==MIR_ASSIGN || in->op==MIR_MOVE || in->op==MIR_UNOP);
+        if ((in->op==MIR_BORROW_MUT || on) && x>=0 && !lent[x]) { lent[x]=true; c->lent[c->lent_count++]=x; }
+    }
+    /* The borrow checker makes places of its own for what an argument refers to, with the same name. No instruction names them, so no
+     * name in the program means one. */
+    for (int i=0;i<f->local_count;i++) if (f->locals[i].name && used[i]) {
+        unsigned h=verify_name_hash(f->locals[i].name)&c->name_mask;
+        c->name_next[i]=c->name_at[h]; c->name_at[h]=i+1;
     }
     for (int i=0;i<f->block_count;i++) {
         size_t size=sizeof(Check)*(1+f->blocks[i].inst_count);
@@ -692,6 +1029,7 @@ static void verify_function(Context *c) {
         c->joined[i]=NULL;
         c->visits[i]=0;
     }
+    find_late(c);
     Env *env=copy_env(c,NULL);
     if (env) {
         for (int i=0;i<f->local_count;i++) if (f->locals[i].is_param) env->v[i]=fresh(c,i);
@@ -722,9 +1060,79 @@ static void verify_function(Context *c) {
         in->proved_u32_div=in->proved_safe && in->op==MIR_BINOP && q->u32_div;
     }
 }
+#ifndef _WIN32
+typedef struct { const SemaProgram *s; MirProgram *m; VerifyReport *reps; DiagList *ds; Arena *arenas; atomic_int next; } VerifyPool;
+static void *verify_worker(void *arg) {
+    VerifyPool *p=arg;
+    for (;;) {
+        int i=atomic_fetch_add_explicit(&p->next,1,memory_order_relaxed);
+        if (i>=p->m->func_count) break;
+        arena_init(&p->arenas[i]);
+        p->reps[i]=(VerifyReport){.assurance_level="checked"};
+        diag_init(&p->ds[i]);
+        Context c={.arena=&p->arenas[i],.s=p->s,.f=&p->m->funcs[i],.report=&p->reps[i],.d=&p->ds[i]};
+        verify_function(&c);
+    }
+    return NULL;
+}
+#endif
 bool clack_verify_mir(Arena *arena,const SemaProgram *sema,MirProgram *mir,
                       bool strict_mode,VerifyReport *report,DiagList *diags) {
     *report=(VerifyReport){.assurance_level="checked"};
+    size_bits=clack_cfg.target && clack_is_wasm(clack_cfg.target)?32:64;
+#ifndef _WIN32
+    long cpus=sysconf(_SC_NPROCESSORS_ONLN);
+    int threads=(cpus>1 && mir->func_count>=16)?(int)(cpus>8?8:cpus):1;
+    if (threads>mir->func_count/4) threads=mir->func_count/4;
+    if (threads>=2) {
+        VerifyReport *reps=calloc((size_t)mir->func_count,sizeof(*reps));
+        DiagList *ds=calloc((size_t)mir->func_count,sizeof(*ds));
+        Arena *arenas=calloc((size_t)mir->func_count,sizeof(*arenas));
+        if (reps && ds && arenas) {
+            VerifyPool pool={.s=sema,.m=mir,.reps=reps,.ds=ds,.arenas=arenas,.next=0};
+            pthread_t th[8]; pthread_attr_t attr;
+            pthread_attr_init(&attr); pthread_attr_setstacksize(&attr,(size_t)64*1024*1024);
+            int started=0;
+            for (int t=0;t<threads-1;t++) if (!pthread_create(&th[started],&attr,verify_worker,&pool)) started++;
+            pthread_attr_destroy(&attr);
+            verify_worker(&pool);
+            for (int t=0;t<started;t++) pthread_join(th[t],NULL);
+            int total=0;
+            for (int i=0;i<mir->func_count;i++) total+=reps[i].count;
+            if (total>0) {
+                report->obligations=arena_alloc(arena,sizeof(ProofObligation)*(size_t)total);
+                report->cap=total;
+            }
+            for (int i=0;i<mir->func_count;i++) {
+                if (reps[i].analysis_incomplete) report->analysis_incomplete=true;
+                for (int k=0;k<reps[i].count;k++) {
+                    ProofObligation o=reps[i].obligations[k];
+                    if (o.func_name) o.func_name=arena_strdup(arena,o.func_name);
+                    if (o.kind) o.kind=arena_strdup(arena,o.kind);
+                    if (o.expr_text) o.expr_text=arena_strdup(arena,o.expr_text);
+                    if (o.reason) o.reason=arena_strdup(arena,o.reason);
+                    report->obligations[report->count++]=o;
+                }
+                for (int k=0;k<ds[i].count;k++) {
+                    Diag *src=&ds[i].items[k];
+                    diag_add(diags,src->level,src->code,src->span,src->message,src->note);
+                    if (src->fix.present && diags->count>0) {
+                        Diag *dst=&diags->items[diags->count-1];
+                        dst->fix.present=true; dst->fix.applies=src->fix.applies; dst->fix.span=src->fix.span;
+                        dst->fix.replacement=src->fix.replacement?strdup(src->fix.replacement):NULL;
+                        dst->fix.message=src->fix.message?strdup(src->fix.message):NULL;
+                    }
+                }
+                diag_free(&ds[i]);
+                arena_free(&arenas[i]);
+            }
+            free(reps); free(ds); free(arenas);
+        } else {
+            free(reps); free(ds); free(arenas);
+            for (int i=0;i<mir->func_count;i++) { Context c={.arena=arena,.s=sema,.f=&mir->funcs[i],.report=report,.d=diags}; verify_function(&c); }
+        }
+    } else
+#endif
     for (int i=0;i<mir->func_count;i++) {
         Context c={.arena=arena,.s=sema,.f=&mir->funcs[i],.report=report,.d=diags};
         verify_function(&c);
@@ -761,7 +1169,7 @@ static void json_string(StrBuf *s,const char *key,const char *v) {
 static const char *status_name(ObligStatus status) {
     return status==OBLIG_PROVED?"proved":status==OBLIG_RUNTIME_CHECKED?"runtime_checked":"unproved";
 }
-bool clack_write_evidence_json(const char *path,const SourceSet *ss,
+SELDOM bool clack_write_evidence_json(const char *path,const SourceSet *ss,
                                const SemaProgram *sema,const MirProgram *mir,
                                const VerifyReport *rep,const char *target,
                                const char *cc_version,const char *compiler_sha256,
@@ -809,7 +1217,7 @@ bool clack_write_evidence_json(const char *path,const SourceSet *ss,
 
 /* Deliberately leave proof holes in the exported scaffolding. An interval
  * verdict is not a proof term independently checked by the AnTT kernel. */
-bool clack_export_antt(const char *out_dir,const SemaProgram *sema,
+SELDOM bool clack_export_antt(const char *out_dir,const SemaProgram *sema,
                        const MirProgram *mir,const VerifyReport *rep) {
     char specs[4096],proofs[4096];
     clack_path_join_buf(out_dir,"specs",specs,sizeof(specs));

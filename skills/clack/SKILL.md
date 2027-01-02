@@ -90,3 +90,12 @@ clack add args                   # use a package; also remove, update, install, 
   - Rust's own names also work, with Rust's meaning: `std::{path, fs, io, process, env, time, sync, rc, cell, collections, net, os::unix::net, mem, cmp, borrow}` and the methods of `String`, `char`, `Vec`, `Option`, `Result` and numbers. Closures, chains, `collect`, `Rc<dyn Trait>` and typed JSON work on all of it. An existing `Rc<T>` cannot become an `Rc<dyn Trait>`, and `thread::scope` is missing; parts of texts and lists are copies; see `docs/guide.md`
   - `Map<String, V>` uses OS-entropy-seeded SipHash-2-4 (O(1), HashDoS-proof, insertion-order preserved)
   - Verified shared libraries (`clack build --release --strict --crate-type cdylib`) preserve full contracts & evidence for Python/C/GPU FFI; `#![forbid(unsafe_code)]` enforced (`CL3105`); Trojan Source bidi Unicode rejected (`CL1002`)
+
+## Fast Eval, Regex, Direct SSE, Walk & Timed Channels (0.12.0+)
+
+- `clack -e` runs via `clack-host` on macOS Apple Silicon (~26 ms cold) and defaults unconstrained `serde_json::from_str(...)` to `serde_json::Value`.
+- `std::regex::find(pat, text) -> Option<String>`, `find_all(pat, text) -> Vec<String>`, `captures(pat, text) -> Option<Vec<String>>` (linear-time, ReDoS-safe).
+- `std::http::sse_next_event(stream) -> Option<(String, String)>` and `sse_next_data(stream) -> Option<String>` decode SSE without a JSON wrapper.
+- `std::sync::channel_recv_timeout(ch, ms) -> Option<String>` blocks up to `ms` milliseconds without polling.
+- `std::fs::walk(dir) -> Result<Vec<String>, String>` returns a sorted recursive walk (never follows symlinks, bounded depth/count).
+- `std::process::sh(cmd) -> ClackCmdOutput` runs a shell command and returns stdout/stderr/code (trusted commands only; use `std::process::run` for untrusted arguments).

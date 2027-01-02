@@ -118,6 +118,21 @@ WRAP
         --sign "$CLACK_SIGN_IDENTITY" "$bin"
     codesign --verify --strict "$bin"
 
+    if [ "$arch" = "arm64" ] && [ -x "$bsrc/build/clack-host" ]; then
+        local hbin="$stage/usr/local/bin/clack-host"
+        cp "$bsrc/build/clack-host" "$hbin"
+        chmod 0755 "$hbin"
+        strip -x "$hbin"
+        check_no_home_paths "$hbin"
+        local hmin
+        hmin="$(vtool -show-build "$hbin" | awk '$1 == "minos" { print $2; exit }')"
+        [ "$hmin" = "$MIN_MACOS" ] || fail "macOS $arch clack-host minos is ${hmin:-unknown}, expected $MIN_MACOS"
+        codesign --force --options runtime --timestamp --identifier dev.clack.host \
+            --entitlements "$bsrc/compiler/clack-host.entitlements" \
+            --sign "$CLACK_SIGN_IDENTITY" "$hbin"
+        codesign --verify --strict "$hbin"
+    fi
+
     cp "$SRC"/runtime/clack_* "$stage/usr/local/share/clack/runtime/"
     for doc in LICENSE NOTICE PRIVACY.md; do
         [ -f "$SRC/$doc" ] && cp "$SRC/$doc" "$stage/usr/local/share/clack/$doc"

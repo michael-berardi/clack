@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.12.0 (2027-01-02)
+
+### Added
+- **macOS Apple Silicon fast in-memory runner (`clack-host`):** companion `MAP_JIT` Mach-O loader (with `com.apple.security.cs.allow-jit` isolated strictly to `clack-host`, out-of-band ready-pipe fallback, and runtime ABI verification) cuts cold `clack -e` / ephemeral `clack run` latency from ~230 ms to ~26 ms (**~8.7× faster**) by eliminating per-snippet macOS first-exec scans.
+- **Expanded `std::regex` API:** added linear-time bounded PikeVM `std::regex::find`, `std::regex::find_all`, and `std::regex::captures`, plus clearer diagnostics when `Regex::new` is attempted.
+- **Zero-envelope SSE decoding:** added `std::http::sse_next_event` (returns `Option<(String, String)>`) and `std::http::sse_next_data` with full UTF-8 sanitization, eliminating JSON-envelope double-parsing (**~10.5× faster** SSE decoding).
+- **Timed channel receive:** added `std::sync::channel_recv_timeout(ch, ms)` to wait without polling loops (wired into simulated tests and LSP).
+- **Agentic scripting & filesystem ergonomics:** added `std::fs::walk(dir)` (deterministic sorted recursive walk using POSIX `openat`/`O_NOFOLLOW`, bounded depth/entry limits), `std::process::sh(cmd)` (returns `ClackCmdOutput`; for trusted commands only — use `std::process::run` for untrusted arguments), and automatic `serde_json::Value` defaulting for unconstrained `serde_json::from_str` in `clack -e` eval mode.
+
+### Performance
+- **Standard library collections (`runtime/clack_std.cl`):** replaced `BTreeMap`/`BTreeSet` with an arena-backed `B=16` B-Tree (**4–8× faster** at N=10,000), `VecDeque` with a power-of-2 ring buffer (**607×–846× faster** on front push/pop at N=50,000), and upgraded `HashMap`/`HashSet`/`DefaultHasher` (**2.5–4.6× faster** pre-sized inserts).
+- **Regex engine (`runtime/clack_rt.c`):** added per-thread bounded LRU compiled-pattern cache, lazy DFA matching with literal `memchr` prefilter, and single-pass forward `replace_all` (**13×–1,175× faster** on repeated patterns and log scans while preserving linear-time ReDoS immunity).
+- **HTTP connection pooling (`runtime/clack_http.c`):** added `CURLSH` TLS/DNS sharing and a bounded thread-safe idle handle pool with strict `curl_easy_reset()` + `CURLOPT_SHARE` detachment isolation (**3×–4.4× faster** on loopback HTTP, avoiding repeated TCP/TLS handshakes).
+- **Typed `serde_json` & copy-on-write `Json` (`compiler/json_glue.h`, `runtime/clack_rt.c`):** inline buffered JSON writer with pre-escaped struct field prefixes and SIMD/SWAR string scan (**3.7× faster** typed `to_string`, **1.6× faster** typed `from_str`, **1.45× faster** WASM `json_ndjson`), plus thread-safe copy-on-write shared arenas for large `Json` subtree reads (**285× faster** on 825 KB transcripts).
+- **Stack-allocated fixed-size arrays `[T; N]` & codegen (`compiler/codegen_c.c`):** bounded Copy fixed-size arrays lower to stack value structs with zero heap allocation (**~3× faster** WASM `blake3`), plus 64×64 L1-tiled `matmul` (**1.42× faster**), zero-copy owned `Map` iteration, and hoisted recursive `&Vec<T>` helpers.
+- **Compiler & verifier speed (`compiler/verify.c`, `driver.c`, `cas.c`, `mir.c`, `stdlib_sema.h`):** hash-indexed parallel per-function verification (TSan-verified, byte-identical evidence JSON), per-unit CAS object cache (`obj-*`) with LPT work-stealing scheduling, O(1) `std_token` hash index, and zero-cost `Seen` initialization (**~1.3× faster** cold and **~2×–4× faster** incremental large builds).
+- **Runtime & concurrency (`runtime/clack_thread.c`, `clack_rt.c`, `clack_wasm.c`):** fast-path uncontended channels with power-of-2 ring masking, in-thread `_setjmp` `panic::catch_unwind` (**56× faster**), buffered `clack_io_read_line` (**10× faster**), SIMD ASCII `to_lower`/`to_upper` (**12× faster**), pre-sized `str::join`, x86_64 SHA-NI hardware crypto support, and WASM SIMD128 byte scanning.
+
+### Assurance & Fixes
+- **Stronger static contract verifier (`compiler/verify.c`):** added sound 128-bit range tracking for `usize`, `isize`, and `u64`, bitwise `&`/`>>` range transfer, symbolic `Vec`/slice/string `.len()` tracking with sound mutation invalidation, and wired statically proved shift elision — doubling statically proved obligations on real multi-file apps (e.g., 678 → 1,388 on Gauss, including 235 proved bounds checks) while keeping `unknown` never proved.
+- **Fixed `#[serde(flatten)]` on `HashMap`:** now serializes map entries instead of internal struct fields.
+
 ## v0.11.0 (2027-01-02)
 
 ### Added

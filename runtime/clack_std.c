@@ -426,25 +426,37 @@ void clack_std_atom_drop(int64_t a) { clack_free((void *)(intptr_t)a); }
 static int64_t cut_to(int64_t n, int64_t bits) {
     return bits == 64 ? n : bits == -32 ? (int64_t)(int32_t)n : (int64_t)((uint64_t)n & ((1ull << bits) - 1));
 }
-int64_t clack_std_atom_do(int64_t a, int64_t what, int64_t x, int64_t bits) {
-    _Atomic int64_t *at = atom_of(a);
+/* A load releases nothing and a store acquires nothing: then it is the part that there is. */
+static inline __attribute__((always_inline)) int64_t atom_with(_Atomic int64_t *at, int64_t what, int64_t x, int64_t bits, memory_order o, memory_order loads, memory_order stores) {
     switch (what) {
-    case 0: return atomic_load(at);
-    case 1: atomic_store(at, x); return 0;
-    case 2: return atomic_exchange(at, x);
-    case 3: if (bits == 64) return atomic_fetch_add(at, x); break;
-    case 4: if (bits == 64) return atomic_fetch_sub(at, x); break;
-    case 5: return atomic_fetch_and(at, x);
-    case 6: return atomic_fetch_or(at, x);
-    case 7: return atomic_fetch_xor(at, x);
+    case 0: return atomic_load_explicit(at, loads);
+    case 1: atomic_store_explicit(at, x, stores); return 0;
+    case 2: return atomic_exchange_explicit(at, x, o);
+    case 3: if (bits == 64) return atomic_fetch_add_explicit(at, x, o); break;
+    case 4: if (bits == 64) return atomic_fetch_sub_explicit(at, x, o); break;
+    case 5: return atomic_fetch_and_explicit(at, x, o);
+    case 6: return atomic_fetch_or_explicit(at, x, o);
+    case 7: return atomic_fetch_xor_explicit(at, x, o);
     }
-    int64_t was = atomic_load(at), to;
+    int64_t was = atomic_load_explicit(at, memory_order_relaxed), to;  /* what counts is the exchange that succeeds */
     do {
         to = what == 3 ? cut_to((int64_t)((uint64_t)was + (uint64_t)x), bits) : what == 4 ? cut_to((int64_t)((uint64_t)was - (uint64_t)x), bits)
            : what == 8 ? (was > x ? was : x) : what == 9 ? (was < x ? was : x)
            : what == 10 ? ((uint64_t)was > (uint64_t)x ? was : x) : ((uint64_t)was < (uint64_t)x ? was : x);
-    } while (!atomic_compare_exchange_weak(at, &was, to));
+    } while (!atomic_compare_exchange_weak_explicit(at, &was, to, o, memory_order_relaxed));
     return was;
+}
+/* `how`: the number of bits, for the strictest order. Or 65536, the place of the order in AtomicOrdering times 256, and the lowest byte of
+ * the number of bits: `(o as i64) << 8 | 65600` for 64 of them. */
+int64_t clack_std_atom_do(int64_t a, int64_t what, int64_t x, int64_t how) {
+    _Atomic int64_t *at = atom_of(a);
+    if (CLACK_LIKELY(how < 65536)) return atom_with(at, what, x, how, memory_order_seq_cst, memory_order_seq_cst, memory_order_seq_cst);
+    int64_t bits = (int8_t)(how & 255);
+    switch (how >> 8 & 255) {
+    case 0: return atom_with(at, what, x, bits, memory_order_relaxed, memory_order_relaxed, memory_order_relaxed);
+    case 1: case 2: case 3: return atom_with(at, what, x, bits, memory_order_acq_rel, memory_order_acquire, memory_order_release);  /* never less than what is asked for */
+    default: return atom_with(at, what, x, bits, memory_order_seq_cst, memory_order_seq_cst, memory_order_seq_cst);
+    }
 }
 int64_t clack_std_atom_swap_if(int64_t a, int64_t x, int64_t y, bool *ok) { *ok = atomic_compare_exchange_strong(atom_of(a), &x, y); return x; }
 void clack_std_atom_fence(void) { atomic_thread_fence(memory_order_seq_cst); }

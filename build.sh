@@ -40,22 +40,44 @@ if [ "$SYSTEM" != Windows ] && ! echo '#include <curl/curl.h>' | "$CC" -E -x c -
   READY=(rt sim net thread gpu ml std check); : > "$OBJ/runtime/clack_http.o"; : > "$OBJ/runtime/libclack_http.a"
 fi
 for r in "${READY[@]}"; do
-  rsmall=(); case "$r" in gpu|http|check) rsmall=(-Os);; esac
+  rsmall=(); case "$r" in gpu|http|check|sim|net|ml) rsmall=(-Os);; esac
   "$CC" "${RTFLAGS[@]}" ${RTCORE[@]+"${RTCORE[@]}"} ${rsmall[@]+"${rsmall[@]}"} -pthread -c "$ROOT/runtime/clack_$r.c" -o "$OBJ/runtime/clack_$r.o" & pids+=($!)
 done
 # The part of the standard library that is written in Clack, as text in the compiler.
 for t in std methods; do sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$/\\n",/' "$ROOT/runtime/clack_$t.cl" > "$OBJ/${t}_library.h"; done
-for s in "${SRCS[@]}"; do
-  [ "$s" = embed ] && continue
+compile() {  # one file of the compiler, with what else its flags are
+  local s=$1 small; shift
   # What waits for the network, a disk or another program gains nothing from being fast, so it is kept small.
-  small=(); case "$s" in diag|driver|cas|testcache|main|macho|elf|verify|macro|slice|closures|common|package|fetch|benchrun|fix|wasm|jsonrpc|lsp|lsp_ask|lsp_look|lsp_names|lsp_tree) small=(-Os);; esac
-  "$CC" $CFLAGS ${small[@]+"${small[@]}"} -DCLACK_ROOT_DIR="\"$ROOT\"" -I"$ROOT/compiler" -I"$ROOT/runtime" -I"$OBJ" -c "$ROOT/compiler/$s.c" -o "$OBJ/$s.o" & pids+=($!)
-done
+  small=(); case "$s" in diag|driver|cas|testcache|main|macho|elf|verify|macro|slice|closures|common|package|fetch|benchrun|fix|wasm|jsonrpc|lsp|lsp_ask|lsp_look|lsp_names|lsp_tree) small=(-Oz);; parser|codegen_c|generic) small=(-Os);; esac
+  if [ "$SYSTEM" != Darwin ] && [ "${small[0]:-}" = "-Oz" ]; then small=(-Os); fi
+  "$CC" $CFLAGS ${small[@]+"${small[@]}"} -DCLACK_ROOT_DIR="\"$ROOT\"" -I"$ROOT/compiler" -I"$ROOT/runtime" -I"$OBJ" "$@" -c "$ROOT/compiler/$s.c" -o "$OBJ/$s.o" & pids+=($!)
+}
+for s in "${SRCS[@]}"; do case "$s" in embed|driver) ;; *) compile "$s";; esac; done
 finish
+# clack-host runs only what a compiler with the same runtime made: both have this hash of the headers and of the objects linked into it.
+HOST_ABI=()
+if [ "$SYSTEM" = Darwin ]; then
+  sha=$(cat "$OBJ"/runtime/*.h "$OBJ/runtime/clack_rt.o" "$OBJ/runtime/clack_std.o" "$OBJ/runtime/clack_thread.o" "$OBJ/runtime/clack_net.o" | shasum -a 256 | cut -d ' ' -f 1)
+  [ ${#sha} = 64 ] || { echo "[clack] no hash of the runtime" >&2; exit 1; }
+  HOST_ABI=(-DCLACK_HOST_ABI_SHA="\"$sha\"")
+fi
+compile driver ${HOST_ABI[@]+"${HOST_ABI[@]}"}
 [ "$SYSTEM" = Darwin ] || for r in "${READY[@]}"; do "$AR" rcs "$OBJ/runtime/libclack_$r.a" "$OBJ/runtime/clack_$r.o"; done
-"$CC" $CFLAGS -DCLACK_EMBED="\"$OBJ/runtime\"" -I"$ROOT/compiler" -c "$ROOT/compiler/embed.c" -o "$OBJ/embed.o"
+"$CC" $CFLAGS -DCLACK_EMBED="\"$OBJ/runtime\"" -I"$ROOT/compiler" -c "$ROOT/compiler/embed.c" -o "$OBJ/embed.o" & pids+=($!)
+finish
 if [ "$SYSTEM" = Windows ]; then "${WINDRES:-${CC%gcc}windres}" -I "$ROOT/compiler" "$ROOT/compiler/clack.rc" -o "$OBJ/manifest.o"; fi
-"$CC" $CFLAGS "$OBJ"/*.o -o "$ROOT/build/clack$EXE" $LDFLAGS
+DEAD_STRIP=(); [ "$SYSTEM" = Darwin ] && DEAD_STRIP=(-Wl,-dead_strip)
+"$CC" $CFLAGS "$OBJ"/*.o -o "$ROOT/build/clack$EXE" ${DEAD_STRIP[@]+"${DEAD_STRIP[@]}"} $LDFLAGS
+if [ "$SYSTEM" = Darwin ] && printf '#if defined(__APPLE__) && defined(__aarch64__)\nOK\n#endif\n' | "$CC" -E -x c - 2>/dev/null | grep -q '^OK$'; then
+  "$CC" $CFLAGS "-ffile-prefix-map=$ROOT/compiler=compiler" -I"$ROOT/runtime" "${HOST_ABI[@]}" -c "$ROOT/compiler/clack_host.c" -o "$OBJ/clack_host.o"
+  "$CC" $CFLAGS -Wl,-export_dynamic "$OBJ/clack_host.o" \
+    "$OBJ/runtime/clack_rt.o" "$OBJ/runtime/clack_std.o" \
+    "$OBJ/runtime/clack_thread.o" "$OBJ/runtime/clack_net.o" \
+    -o "$ROOT/build/clack-host" $LDFLAGS
+  if command -v codesign >/dev/null; then
+    said=$(codesign --force --sign - --entitlements "$ROOT/compiler/clack-host.entitlements" "$ROOT/build/clack-host" 2>&1) || { echo "[clack] clack-host is not signed: $said" >&2; exit 1; }
+  fi
+fi
 t1=$(python3 -c 'import time; print(int(time.time()*1000))' 2>/dev/null || echo 0)
 if [ "$t0" != "0" ] && [ "$t1" != "0" ]; then
   echo "[clack] built $ROOT/build/clack$EXE in $((t1 - t0)) ms ($(wc -c < "$ROOT/build/clack$EXE" | tr -d ' ') bytes)"

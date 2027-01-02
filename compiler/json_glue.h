@@ -163,20 +163,49 @@ static void defaults(CG *g,Text t,Text place,Span at) {
 }
 
 /* ---- writing ---- */
+/* What is known of the object that is being written: its brace is still to come, it may be empty, or there is something in it. Where that is
+ * known, the name of a field is one text with the brace or the comma before it. */
+typedef enum { UNOPENED, PERHAPS, SOME } Written;
+/* `name` as a JSON text has it, as clack_jw_str writes it, and then `after`. */
+static Text json_name(CG *g,Text before,Text name,Text after) {
+    StrBuf b={0}; sb_printf(&b,"%s\"",before);
+    for (const unsigned char *c=(const unsigned char *)name;*c;c++) {
+        static const char from[]="\"\\\b\f\n\r\t",to[]="\"\\bfnrt"; const char *at=strchr(from,*c);
+        if (at) { sb_push_char(&b,'\\'); sb_push_char(&b,to[at-from]); } else if (*c<32) sb_printf(&b,"\\u%04x",*c); else sb_push_char(&b,(char)*c);
+    }
+    sb_printf(&b,"\"%s",after);
+    return save(g,&b);
+}
+static void writes_name(CG *g,Written *w,Text name) {
+    if (*w==PERHAPS) line(g,"clack_jw_key(o, %s);",quoted(g,name));
+    else { Text s=json_name(g,*w==SOME?",":"{",name,":"); line(g,"clack_jw_name(o, %s, %zu);",quote(g,s),strlen(s)); }
+    *w=SOME;
+}
+/* The same with a text as its value: the tag of an enum. */
+static void writes_tag(CG *g,Written *w,Text name,Text value) {
+    writes_name(g,w,name);
+    Text s=json_name(g,"",value,""); line(g,"clack_jw_raw(o, %s, %zu);",quote(g,s),strlen(s));
+}
+static void writes_end(CG *g,Written *w) { if (*w==UNOPENED) line(g,"clack_jw_open(o, '{');"); line(g,"clack_jw_close(o, '}');"); }
 /* The entries of a struct or a map, without the braces: what `flatten` and `tag` put into the object around it. */
 static void writes_entries(CG *g,Text t,Text code,Span at);
-static void writes_fields(CG *g,StructField *f,int n,Text from,Text rules) {
+static void writes_fields(CG *g,StructField *f,int n,Text from,Text rules,Written *w) {
     for (int i=0;i<n;i++) {
         if (left_out(g,&f[i],true)) continue;
         Text t=type(g,f[i].type),code=fmt(g,"%s%s",from,ident(g,f[i].name)),cond=SERDE(&f[i],"skip_serializing_if");
         if (cond) {
             Text test=test_of(g,f[i].skip_if,cond,t,code);
             if (!test) { error(g,f[i].span,fmt(g,"skip_serializing_if: there is no `%s` for a value of this type",cond)); continue; }
+            if (*w==UNOPENED) { line(g,"clack_jw_open(o, '{');"); *w=PERHAPS; }
             line(g,"if (!(%s)) {",test); g->indent++;
         }
-        if (SERDE(&f[i],"flatten")) writes_entries(g,t,code,f[i].span);
-        else { line(g,"clack_jw_key(o, %s);",quoted(g,field_name(g,&f[i],rules,true))); if (f[i].write_fn) writes_by(g,f[i].write_fn,owner_of(g,f[i].write_fn),code); else writes(g,t,code); }
-        if (cond) { g->indent--; line(g,"}"); }
+        Written was=*w;
+        if (SERDE(&f[i],"flatten")) {
+            if (*w==UNOPENED) { line(g,"clack_jw_open(o, '{');"); *w=was=PERHAPS; }
+            if (*w==SOME) line(g,"o->fresh = false;");
+            writes_entries(g,t,code,f[i].span);
+        } else { writes_name(g,w,field_name(g,&f[i],rules,true)); if (f[i].write_fn) writes_by(g,f[i].write_fn,owner_of(g,f[i].write_fn),code); else writes(g,t,code); }
+        if (cond) { *w=was; g->indent--; line(g,"}"); }
     }
 }
 static void writes_map(CG *g,Text t,Text code) {
@@ -196,10 +225,11 @@ static void writes_entries(CG *g,Text t,Text code,Span at) {
         line(g,"if (%s.is_some) {",code); g->indent++; writes_entries(g,arg(g,t,0),fmt(g,"%s.val",code),at); g->indent--; line(g,"}");
     } else if (serde_type(it,"Value")) {
         line(g,"if (%s.tag == 5) {",code); g->indent++; writes_map(g,fmt(g,"Map<String,%s>",t),fmt(g,"%s.u.%s.f0",code,ident(g,"Object"))); g->indent--; line(g,"}");
-    } else if (it && it->kind==ITEM_STRUCT && !tuple_like(it->fields,it->field_count)) {
-        if (may_serde(g,it,"Serialize",at)) writes_fields(g,it->fields,it->field_count,fmt(g,"%s.",code),field_rules(g,it,NULL));
+    } else if (it && it->kind==ITEM_STRUCT && !it->on_write && !tuple_like(it->fields,it->field_count)) {
+        Written w=PERHAPS;
+        if (may_serde(g,it,"Serialize",at)) writes_fields(g,it->fields,it->field_count,fmt(g,"%s.",code),field_rules(g,it,NULL),&w);
     } else if (it && it->kind==ITEM_ENUM && !may_serde(g,it,"Serialize",at)) return;
-    else if (it && it->kind==ITEM_ENUM) {  /* its own object, without the braces */
+    else if (it && (it->kind==ITEM_ENUM || it->on_write)) {  /* its own object, without the braces: a HashMap, too */
         Text buf=fresh(g);
         line(g,"{"); g->indent++;
         line(g,"ClackJsonOut %s = {.wide = o->wide, .pretty = o->pretty, .depth = o->depth - 1}, *outer = o; o = &%s;",buf,buf);
@@ -214,19 +244,19 @@ static void writes_variant(CG *g,Item *it,int i) {
     bool untagged=SERDE(it,"untagged") || SERDE(v,"untagged"),unit=!v->tuple_count && !v->struct_field_count;
     Text t=v->tuple_count==1?type(g,v->tuple_types[0]):NULL;
     if (untagged) tag=content=NULL;
+    Written w=UNOPENED;
     if (tag) {
-        line(g,"clack_jw_open(o, '{');");
-        line(g,"clack_jw_key(o, %s); clack_jw_str(o, %s);",quoted(g,tag),quoted(g,name));
+        writes_tag(g,&w,tag,name);
         if (!content) {
-            if (v->struct_field_count) writes_fields(g,v->struct_fields,v->struct_field_count,from,field_rules(g,it,v));
-            else if (t) writes_entries(g,t,fmt(g,"%sf0",from),v->span);
+            if (v->struct_field_count) writes_fields(g,v->struct_fields,v->struct_field_count,from,field_rules(g,it,v),&w);
+            else if (t) { line(g,"o->fresh = false;"); writes_entries(g,t,fmt(g,"%sf0",from),v->span); }
             else if (!unit) error(g,v->span,"a variant with several values has no place in an object with a `tag`");
             line(g,"clack_jw_close(o, '}');"); return;
         }
-        if (!unit) line(g,"clack_jw_key(o, %s);",quoted(g,content));
+        if (!unit) writes_name(g,&w,content);
     } else if (!untagged) {
-        if (unit) { line(g,"clack_jw_str(o, %s);",quoted(g,name)); return; }
-        line(g,"clack_jw_open(o, '{'); clack_jw_key(o, %s);",quoted(g,name));
+        if (unit) { Text s=json_name(g,"",name,""); line(g,"clack_jw_raw(o, %s, %zu);",quote(g,s),strlen(s)); return; }
+        writes_name(g,&w,name);
     } else if (unit) line(g,"clack_jw_raw(o, \"null\", 4);");
     if (t) writes(g,t,fmt(g,"%sf0",from));
     else if (v->tuple_count) {
@@ -234,9 +264,9 @@ static void writes_variant(CG *g,Item *it,int i) {
         for (int k=0;k<v->tuple_count;k++) { line(g,"clack_jw_item(o);"); writes(g,type(g,v->tuple_types[k]),fmt(g,"%sf%d",from,k)); }
         line(g,"clack_jw_close(o, ']');");
     } else if (v->struct_field_count) {
-        line(g,"clack_jw_open(o, '{');");
-        writes_fields(g,v->struct_fields,v->struct_field_count,from,field_rules(g,it,v));
-        line(g,"clack_jw_close(o, '}');");
+        Written in=UNOPENED;
+        writes_fields(g,v->struct_fields,v->struct_field_count,from,field_rules(g,it,v),&in);
+        writes_end(g,&in);
     }
     if (!untagged) line(g,"clack_jw_close(o, '}');");
 }
@@ -290,11 +320,10 @@ static Text writer(CG *g,Text t) {
             }
             line(g,"clack_jw_close(o, ']');");
         } else {
-            Text tag=SERDE(it,"tag");
-            line(g,"clack_jw_open(o, '{');");
-            if (tag) line(g,"clack_jw_key(o, %s); clack_jw_str(o, %s);",quoted(g,tag),quoted(g,written(it)));
-            writes_fields(g,it->fields,it->field_count,"v->",field_rules(g,it,NULL));
-            line(g,"clack_jw_close(o, '}');");
+            Text tag=SERDE(it,"tag"); Written w=UNOPENED;
+            if (tag) writes_tag(g,&w,tag,written(it));
+            writes_fields(g,it->fields,it->field_count,"v->",field_rules(g,it,NULL),&w);
+            writes_end(g,&w);
         }
     }
     aside_end(g,&a);
@@ -325,6 +354,27 @@ static Text one_of(CG *g,Text *names,int n,Text what) {
     StrBuf b={0}; sb_push_str(&b,"expected one of ");
     for (int i=0;i<n;i++) sb_printf(&b,"%s`%s`",i?", ":"",names[i]);
     return save(g,&b);
+}
+/* Goes to `to` where `key`, which has n bytes, is a name of this field. */
+static void goes_to_named(CG *g,Text key,size_t n,Text name,const Attr *attrs,int count,Text to) {
+    if (strlen(name)==n) line(g,"if (!memcmp(%s.data, %s, %zu)) goto %s;",key,quote(g,name),n,to);
+    for (int i=0;i<count;i++) if (eq(attrs[i].name,"serde")) for (Text at=attrs[i].arg;at && (at=strstr(at,"alias=\""));) {
+        at+=7; Text end=strchr(at,'"');
+        if (!end) break;
+        if ((size_t)(end-at)==n) line(g,"if (!memcmp(%s.data, %s, %zu)) goto %s;",key,quote(g,arena_strndup(&g->mem,at,n)),n,to);
+        at=end;
+    }
+}
+/* The next length above `than` that a name of these fields has; -1 when there is none. */
+static long longer_name(CG *g,StructField *f,int n,Text rules,long than) {
+    long best=-1;
+    #define LONGER(k) do { long is=(long)(k); if (is>than && (best<0 || is<best)) best=is; } while (0)
+    for (int i=0;i<n;i++) if (!left_out(g,&f[i],false) && !SERDE(&f[i],"flatten")) {
+        LONGER(strlen(field_name(g,&f[i],rules,false)));
+        for (int k=0;k<f[i].attr_count;k++) if (eq(f[i].attrs[k].name,"serde")) for (Text at=f[i].attrs[k].arg;at && (at=strstr(at,"alias=\""));) { at+=7; Text end=strchr(at,'"'); if (!end) break; LONGER(end-at); at=end; }
+    }
+    #undef LONGER
+    return best;
 }
 /* Whether the text `key` is one of the names of this field or variant. */
 static Text is_named(CG *g,Text key,Text name,const Attr *attrs,int count) {
@@ -382,26 +432,41 @@ static void reads_fields(CG *g,StructField *f,int n,Text to,Text rules,Text expe
     }
     line(g,"if (!clack_jr_open(in, '{', %s)) return false;",quote(g,expected));
     if (flat) { line(g,"ClackJsonOut rest = {0};"); line(g,"clack_jw_open(&rest, '{');"); }
+    /* The fields mostly come in the order in which they are written here: after each, the next one is looked for first. */
+    int next=-1,id=++g->json_fns;
+    for (int i=n-1;i>=0;i--) if (!left_out(g,&f[i],false) && !SERDE(&f[i],"flatten")) next=i;
+    if (next>=0) { Text s=json_name(g,"",field_name(g,&f[next],rules,false),":"); line(g,"if (clack_jr_guess(in, %s, %zu)) goto f%d_%d;",quote(g,s),strlen(s),id,next); }
     line(g,"for (ClackString key; clack_jr_key(in, &key);) {"); g->indent++;
     Text bad=flat?"goto bad":"return false";
-    bool first=true;
-    for (int i=0;i<n;i++) if (!left_out(g,&f[i],false) && !SERDE(&f[i],"flatten")) {
-        Text place=fmt(g,"%s%s",to,ident(g,f[i].name)),t=type(g,f[i].type),name=field_name(g,&f[i],rules,false);
-        line(g,"%sif (%s) {",first?"":"else ",is_named(g,"key",name,f[i].attrs,f[i].attr_count)); g->indent++; first=false;
-        line(g,"if (had[%d]) { clack_jr_twice(in, %s); %s; }",i,quote(g,name),bad);
-        line(g,"had[%d] = true;",i);
-        if (kept) drop(g,val(t,place));
-        if (kept && managed(g,t)) zero(g,val(t,place));
-        line(g,"if (!%s) %s;",reads_field(g,&f[i],t,place),bad);
-        g->indent--; line(g,"}");
+    if (next>=0) {
+        line(g,"switch (key.len) {");
+        for (long len=-1;(len=longer_name(g,f,n,rules,len))>=0;) {
+            line(g,"case %ld:",len); g->indent++;
+            for (int i=0;i<n;i++) if (!left_out(g,&f[i],false) && !SERDE(&f[i],"flatten")) goes_to_named(g,"key",(size_t)len,field_name(g,&f[i],rules,false),f[i].attrs,f[i].attr_count,fmt(g,"f%d_%d",id,i));
+            line(g,"break;"); g->indent--;
+        }
+        line(g,"}");
     }
-    line(g,"%s{",first?"":"else "); g->indent++;
     if (flat) {
         line(g,"clack_jw_key(&rest, key);"); line(g,"ClackString raw;");
         line(g,"if (!clack_jr_aside(in, &raw)) goto bad;"); line(g,"clack_jw_raw(&rest, raw.data, raw.len);");
     } else if (deny) line(g,"return clack_jr_unknown(in, \"field\", key, %s);",quote(g,one_of(g,names,real,"fields")));
     else line(g,"if (!clack_jr_skip(in)) return false;");
-    g->indent--; line(g,"}");
+    if (next>=0) line(g,"continue;");
+    for (int i=next;i>=0;i=next) {
+        Text place=fmt(g,"%s%s",to,ident(g,f[i].name)),t=type(g,f[i].type),name=field_name(g,&f[i],rules,false);
+        for (next=i+1;next<n && (left_out(g,&f[next],false) || SERDE(&f[next],"flatten"));) next++;
+        if (next>=n) next=-1;
+        line(g,"f%d_%d: {",id,i); g->indent++;
+        line(g,"if (had[%d]) { clack_jr_twice(in, %s); %s; }",i,quote(g,name),bad);
+        line(g,"had[%d] = true;",i);
+        if (kept) drop(g,val(t,place));
+        if (kept && managed(g,t)) zero(g,val(t,place));
+        line(g,"if (!%s) %s;",reads_field(g,&f[i],t,place),bad);
+        if (next>=0) { Text s=json_name(g,"",field_name(g,&f[next],rules,false),":"); line(g,"if (clack_jr_guess(in, %s, %zu)) goto f%d_%d;",quote(g,s),strlen(s),id,next); }
+        line(g,"continue;");
+        g->indent--; line(g,"}");
+    }
     g->indent--; line(g,"}");
     line(g,"if (in->kind) %s;",bad);
     if (flat) {
@@ -412,7 +477,7 @@ static void reads_fields(CG *g,StructField *f,int n,Text to,Text rules,Text expe
             line(g,"{"); g->indent++;
             if (kept) drop(g,val(t,place));
             if (kept && managed(g,t)) zero(g,val(t,place));
-            line(g,"ClackJsonIn part = clack_jr_part((ClackString){rest.data, rest.len, 0}), *whole = in; in = &part;");
+            line(g,"ClackJsonIn part = clack_jr_part((ClackString){rest.data, clack_jw_len(&rest), 0}), *whole = in; in = &part;");
             line(g,"bool ok = %s;",reads(g,t,place));
             line(g,"in = whole;");
             if (perhaps) line(g,"if (!ok) { clack_jr_free(&part); } else");
@@ -519,7 +584,7 @@ static void reads_enum(CG *g,Text t,Item *it) {
     }
     if (tag) {
         line(g,"clack_str_drop(&name);"); line(g,"bool ok = false;");
-        line(g,"ClackJsonIn part = clack_jr_%s;",content?"here(in, body)":"part((ClackString){rest.data, rest.len, 0})");
+        line(g,"ClackJsonIn part = clack_jr_%s;",content?"here(in, body)":"part((ClackString){rest.data, clack_jw_len(&rest), 0})");
     } else line(g,"if (kind == '{') {"),g->indent++,line(g,"if (!clack_jr_colon(in)) return false;");
     line(g,"switch (which) {"); g->indent++;
     for (int i=0;i<it->variant_count;i++) {
@@ -568,7 +633,8 @@ static Text reader(CG *g,Text t) {
         line(g,"if (!clack_jr_open(in, '[', \"a sequence\")) return false;");
         line(g,"*out = clack_vec_new(sizeof(%s));",ec);
         line(g,"while (clack_jr_next(in)) {"); g->indent++;
-        line(g,"%s one = {0};",ec); line(g,"bool ok = %s;",reads(g,et,"one")); line(g,"clack_vec_push_raw(out, &one);");
+        line(g,"%s one = {0};",ec); line(g,"bool ok = %s;",reads(g,et,"one"));
+        line(g,"if (out->len < out->cap) ((%s *)out->data)[out->len++] = one; else clack_vec_push_raw(out, &one);",ec);
         line(g,"if (!ok) return false;");
         Text many=arg(g,t,1);
         if (many) {
@@ -684,7 +750,7 @@ static Value to_json_or(CG *g,Value x,Text failed) {
     writes(g,got.type,got.code);
     if (failed) { line(g,"%s = text.error;",failed); line(g,"if (!%s.data) {",failed); g->indent++; }
     else line(g,"clack_assert_cond(!text.error.data, \"a value that JSON cannot hold\", %s);",loc(g,NULL));
-    line(g,"ClackJsonIn part = clack_jr_part((ClackString){text.data, text.len, 0}), *in = &part;");
+    line(g,"ClackJsonIn part = clack_jr_part((ClackString){text.data, clack_jw_len(&text), 0}), *in = &part;");
     line(g,"clack_assert_cond(%s, \"a value that JSON cannot hold\", %s);",reads(g,v,out.code),loc(g,NULL));
     line(g,"clack_jr_free(in);");
     if (failed) { g->indent--; line(g,"}"); }
@@ -783,7 +849,7 @@ static Value serde_call(CG *g,Expr *e,Text n,Text expected) {
         line(g,"if (o->error.data) { %s.err = (%s){ .%s = o->error, .%s = 'd' }; clack_free(text.data); }",r.code,storage(g,fail),ident(g,"message"),ident(g,"kind"));
         line(g,"else {"); g->indent++;
         line(g,"%s.is_ok = true;",r.code);
-        if (bytes) line(g,"%s.ok = (ClackVec){(uint8_t *)text.data, text.len, text.cap, 1};",r.code);
+        if (bytes) line(g,"%s.ok = (ClackVec){(uint8_t *)text.data, clack_jw_len(&text), (size_t)(text.end - text.data), 1};",r.code);
         else line(g,"%s.ok = clack_jw_done(o);",r.code);
         g->indent--; line(g,"}");
         g->indent--; line(g,"}");
@@ -802,7 +868,7 @@ static Value serde_call(CG *g,Expr *e,Text n,Text expected) {
         line(g,"{"); g->indent++;
         if (from_value) {
             line(g,"ClackJsonOut text = {.wide = true}, *o = &text;"); writes(g,x.type,x.code);
-            line(g,"ClackJsonIn reader = clack_jr_part((ClackString){text.data, text.len, 0}), *in = &reader;");
+            line(g,"ClackJsonIn reader = clack_jr_part((ClackString){text.data, clack_jw_len(&text), 0}), *in = &reader;");
         } else {
             bool bytes=generic(x.type,"Vec");
             line(g,"ClackJsonIn reader = {.s = (const char *)%s.data, .n = %s.len}, *in = &reader;",x.code,x.code);
@@ -907,7 +973,7 @@ static Text json_helper(CG *g,Text what) {
         Text head=fmt(g,"static void %s(ClackString *out, const %s *v)",name,ct),as_json=writer(g,v);
         sb_printf(&g->protos,"%s;\n",head);
         sb_printf(&b,"%s {\n    ClackString s = {0};\n    switch (v->tag) {\n    case 1: s = clack_str_from_cstr(v->%s ? \"Bool(true)\" : \"Bool(false)\"); break;\n",head,yes);
-        sb_printf(&b,"    case 2: { ClackJsonOut text = {0}; %s(&text, v); s = clack_str_fmt(\"Number(%%.*s)\", (int)text.len, text.data); clack_free(text.data); break; }\n",as_json);
+        sb_printf(&b,"    case 2: { ClackJsonOut text = {0}; %s(&text, v); s = clack_str_fmt(\"Number(%%.*s)\", (int)clack_jw_len(&text), text.data); clack_free(text.data); break; }\n",as_json);
         sb_printf(&b,"    case 3: { ClackString q = clack_str_quoted(v->%s); s = clack_str_fmt(\"String(%%s)\", q.data); clack_str_drop(&q); break; }\n",str);
         sb_printf(&b,"    case 4:\n        clack_str_push_str(out, CLACK_STR(\"Array [\", 7));\n        for (size_t i = 0; i < v->%s.len; ++i) {\n"
             "            if (i) clack_str_push_str(out, CLACK_STR(\", \", 2));\n            %s(out, (const %s *)v->%s.data + i);\n        }\n"

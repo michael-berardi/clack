@@ -76,7 +76,7 @@ typedef struct {
     char **mods; int mod_count,mod_cap; /* the path of every module */
     const PackageSet *packages; int package; /* the one being collected */
     bool *forbids; /* which packages do without `unsafe` */
-    StdName *std; int std_count; bool std_used,*std_file; int std_files; /* `std_file`: which files speak of Rust's library */
+    StdName *std; int std_count; int *std_tok_at,*std_tok_next; unsigned std_tok_mask; bool std_used,*std_file; int std_files; /* `std_file`: which files speak of Rust's library */
     int library_file; /* the library's own source, or -1 */
     bool serde; /* the program names serde_json */
     int traits_file;

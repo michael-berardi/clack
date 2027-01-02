@@ -76,7 +76,7 @@ typedef struct Handle {
     struct Handle *next;
     int64_t id;
     Kind kind;
-    size_t refs;
+    atomic_size_t refs;  /* one of them is that of the handle itself, until it is dropped */
     bool dropped;
 } Handle;
 
@@ -111,6 +111,7 @@ static int64_t publish(Handle *h, Kind kind) {
         Handle **link = lookup(id);
         if (!*link) {
             *h = (Handle){.id = id, .kind = kind};
+            atomic_init(&h->refs, 1);
             *link = h;
             pthread_mutex_unlock(&shard_locks[s]);
             return id;
@@ -124,21 +125,21 @@ static Handle *acquire(int64_t id, Kind kind, bool drop) {
     pthread_mutex_lock(&shard_locks[s]);
     Handle *h = *lookup(id);
     if (h && h->kind == kind && !h->dropped) {
-        ++h->refs;
-        h->dropped = drop;
+        if (drop) h->dropped = true;  /* and has the one of the handle */
+        else atomic_fetch_add_explicit(&h->refs, 1, memory_order_relaxed);
     } else h = NULL;
     pthread_mutex_unlock(&shard_locks[s]);
     return h;
 }
 
-/* Returns true only to the final owner, responsible for destruction. */
+/* Returns true only to the final owner, responsible for destruction. None are left only after the drop, and then nobody gets another. */
 static bool release(Handle *h) {
+    if (atomic_fetch_sub_explicit(&h->refs, 1, memory_order_acq_rel) != 1) return false;
     size_t s = shard_of(h->id);
     pthread_mutex_lock(&shard_locks[s]);
-    bool destroy = --h->refs == 0 && h->dropped;
-    if (destroy) *lookup(h->id) = h->next;
+    *lookup(h->id) = h->next;
     pthread_mutex_unlock(&shard_locks[s]);
-    return destroy;
+    return true;
 }
 
 typedef struct {
@@ -240,41 +241,51 @@ int64_t clack_atomic_new(int64_t init) {
     return publish(&a->handle, ATOMIC);
 }
 
+/* The number, with the lock of its handle held: it is not dropped as long, and one lock is all it takes. NULL, without it, where there is none. */
+static AtomicI64 *atomic_held(int64_t id) {
+    pthread_mutex_lock(&shard_locks[shard_of(id)]);
+    Handle *h = *lookup(id);
+    if (h && h->kind == ATOMIC && !h->dropped) return (AtomicI64 *)h;
+    pthread_mutex_unlock(&shard_locks[shard_of(id)]);
+    return NULL;
+}
+static void atomic_let_go(int64_t id) { pthread_mutex_unlock(&shard_locks[shard_of(id)]); }
+
 int64_t clack_atomic_load(int64_t id, int64_t order) {
-    AtomicI64 *a = (AtomicI64 *)acquire(id, ATOMIC, false);
+    AtomicI64 *a = atomic_held(id);
     if (!a) return 0;
     memory_order mo = map_order(order);
     if (mo == memory_order_release || mo == memory_order_acq_rel) mo = memory_order_acquire;
     int64_t v = atomic_load_explicit(&a->value, mo);
-    if (release(&a->handle)) free(a);
+    atomic_let_go(id);
     return v;
 }
 
 void clack_atomic_store(int64_t id, int64_t val, int64_t order) {
-    AtomicI64 *a = (AtomicI64 *)acquire(id, ATOMIC, false);
+    AtomicI64 *a = atomic_held(id);
     if (!a) return;
     memory_order mo = map_order(order);
     if (mo == memory_order_acquire || mo == memory_order_acq_rel) mo = memory_order_release;
     atomic_store_explicit(&a->value, val, mo);
-    if (release(&a->handle)) free(a);
+    atomic_let_go(id);
 }
 
 int64_t clack_atomic_fetch_add(int64_t id, int64_t delta, int64_t order) {
-    AtomicI64 *a = (AtomicI64 *)acquire(id, ATOMIC, false);
+    AtomicI64 *a = atomic_held(id);
     if (!a) return 0;
     int64_t old = atomic_fetch_add_explicit(&a->value, delta, map_order(order));
-    if (release(&a->handle)) free(a);
+    atomic_let_go(id);
     return old;
 }
 
 bool clack_atomic_cas(int64_t id, int64_t expected, int64_t desired, int64_t order) {
-    AtomicI64 *a = (AtomicI64 *)acquire(id, ATOMIC, false);
+    AtomicI64 *a = atomic_held(id);
     if (!a) return false;
     memory_order succ = map_order(order);
     memory_order fail = (succ == memory_order_release || succ == memory_order_acq_rel)
                         ? memory_order_relaxed : succ;
     bool ok = atomic_compare_exchange_strong_explicit(&a->value, &expected, desired, succ, fail);
-    if (release(&a->handle)) free(a);
+    atomic_let_go(id);
     return ok;
 }
 
@@ -434,16 +445,18 @@ bool clack_chan_send(int64_t id, ClackString msg) {
     return sent;
 }
 
-static bool channel_receive(int64_t id, ClackString *out, bool block) {
+static int64_t ms_from_now(int64_t ms);
+/* ms: -1 waits for as long as it takes, 0 does not wait. */
+static bool channel_receive(int64_t id, ClackString *out, int64_t ms) {
     if (!out) return false;
     *out = (ClackString){0};
     Channel *c = (Channel *)acquire(id, CHANNEL, false);
     if (!c) return false;
     bool stoppable = clack_stoppable();
-    Waiter w = {NULL, PTHREAD_COND_INITIALIZER, false};
-    if (stoppable) clack_stop_ops->watch(&c->lock, &w.ready);
+    Waiter w;
+    int64_t until = 0;
     pthread_mutex_lock(&c->lock);
-    bool received = false, again = false;
+    bool received = false, again = false, ready = false;
     for (;;) {
         if (c->head) {
             int may = stoppable && clack_stopped() ? 0 : stoppable ? clack_stop_ops->claim() : 1;
@@ -456,7 +469,19 @@ static bool channel_receive(int64_t id, ClackString *out, bool block) {
             received = may == 1;
             break;
         }
-        if (!block || c->closed || wait_in(&c->line, &c->lock, &w, stoppable, 0, again)) break;
+        if (!ms || c->closed) break;
+        if (!ready) {  /* only who waits needs a condition and the clock */
+            w = (Waiter){NULL, PTHREAD_COND_INITIALIZER, false};
+            if (ms > 0) until = ms_from_now(ms);
+            ready = true;
+            if (stoppable) {  /* the task's lock comes first, so it looks once more */
+                pthread_mutex_unlock(&c->lock);
+                clack_stop_ops->watch(&c->lock, &w.ready);
+                pthread_mutex_lock(&c->lock);
+                continue;
+            }
+        }
+        if (wait_in(&c->line, &c->lock, &w, stoppable, until, again)) break;
         again = true;
     }
     if (!received && c->head) wake_one(&c->line);  /* what this one does not take is for the next */
@@ -467,16 +492,20 @@ static bool channel_receive(int64_t id, ClackString *out, bool block) {
         *out = msg->text;
         free(msg);
     }
-    pthread_mutex_unlock(&c->lock);
-    if (stoppable) clack_stop_ops->unwatch();
-    pthread_cond_destroy(&w.ready);
-    pthread_mutex_lock(&c->lock);
+    if (ready) {
+        pthread_mutex_unlock(&c->lock);
+        if (stoppable) clack_stop_ops->unwatch();
+        pthread_cond_destroy(&w.ready);
+        pthread_mutex_lock(&c->lock);
+    }
     channel_release(c);
     return received;
 }
 
-bool clack_chan_recv(int64_t id, ClackString *out) { return channel_receive(id, out, true); }
-bool clack_chan_try_recv(int64_t id, ClackString *out) { return channel_receive(id, out, false); }
+bool clack_chan_recv(int64_t id, ClackString *out) { return channel_receive(id, out, -1); }
+bool clack_chan_try_recv(int64_t id, ClackString *out) { return channel_receive(id, out, 0); }
+/* False after `ms` milliseconds without a message, and at once where the channel is closed and empty. */
+bool clack_chan_recv_timeout(int64_t id, int64_t ms, ClackString *out) { return channel_receive(id, out, ms > 0 ? ms : 0); }
 
 static void channel_close(int64_t id, bool drop) {
     Channel *c = (Channel *)acquire(id, CHANNEL, drop);
@@ -539,11 +568,13 @@ struct ClackTaskState {
 
 typedef struct Frame { struct Frame *up; int64_t deadline; size_t held; } Frame;
 /* What a thread knows of itself; only that thread uses it. */
-typedef struct {
+typedef struct Self_ {
     ClackTaskState *task;
     int64_t deadline; /* the nearest one, monotonic ns, 0 without */
     bool late;        /* something was cut short by it */
     bool no_pipe, running;
+    bool here;        /* the next task runs on this thread: clack_std_task_here */
+    bool releasing;   /* true while let_go_from is draining this frame's held locks */
     int past;
     Frame *frames;
     struct Held { int64_t id; void (*give)(int64_t); } *held;    /* mutexes */
@@ -552,6 +583,7 @@ typedef struct {
     Group *building;
     char *pending;    /* an arm of join! panicked */
     _Atomic(Seat *) seat; /* of a thread that is no task */
+    struct Self_ *around; /* whose thread this is, for a task that runs on that of another one */
     jmp_buf out;
 } Self;
 
@@ -625,14 +657,24 @@ static void hold_as(int64_t id, void (*give)(int64_t)) {
 }
 static void hold(int64_t id) { hold_as(id, give_mutex); }
 static void let_go(int64_t id) {
-    Self *s = self_get();
-    for (size_t i = s ? s->held_len : 0; i-- > 0;) if (s->held[i].id == id) {
-        for (; i + 1 < s->held_len; ++i) s->held[i] = s->held[i + 1];
-        --s->held_len;
-        return;
+    for (Self *s = self_get(); s; s = s->around) {
+        if (s->releasing) return;
+        for (size_t i = s->held_len; i-- > 0;) if (s->held[i].id == id) {
+            for (; i + 1 < s->held_len; ++i) s->held[i] = s->held[i + 1];
+            --s->held_len;
+            return;
+        }
     }
 }
-static void let_go_from(Self *s, size_t n) { while (s->held_len > n) { struct Held h = s->held[s->held_len - 1]; h.give(h.id); } }
+static void let_go_from(Self *s, size_t n) {
+    bool was = s->releasing;
+    s->releasing = true;
+    while (s->held_len > n) {
+        struct Held h = s->held[--s->held_len];
+        h.give(h.id);
+    }
+    s->releasing = was;
+}
 static void op_holds(int64_t lock, void (*give)(int64_t), bool taken) { if (taken) hold_as(lock, give); else let_go(lock); }
 
 static bool op_stoppable(void) {
@@ -826,7 +868,7 @@ static ClackTaskState *task_at(int64_t t) { return (ClackTaskState *)(intptr_t)t
 int64_t clack_std_task_keep(int64_t t) { atomic_fetch_add(&task_at(t)->refs, 1); return t; }
 void clack_std_task_drop(int64_t t) { if (t) task_release(task_at(t)); }
 void clack_std_task_abort(int64_t t) { clack_task_abort((ClackTask){task_at(t)}); }
-static Seat *seat_mine(void) { Self *s = self_make(); return s->task ? seat_at(&s->task->seat, false) : seat_at(&s->seat, main_thread()); }
+static Seat *seat_mine(void) { Self *s = self_make(); while (s->around) s = s->around; return s->task ? seat_at(&s->task->seat, false) : seat_at(&s->seat, main_thread()); }
 int64_t clack_std_seat_keep(int64_t h) { atomic_fetch_add(&((Seat *)(intptr_t)h)->refs, 1); return h; }
 void clack_std_seat_drop(int64_t h) { seat_release((Seat *)(intptr_t)h); }
 int64_t clack_std_seat_mine(void) { return clack_std_seat_keep((int64_t)(intptr_t)seat_mine()); }
@@ -953,6 +995,58 @@ static void task_release(ClackTaskState *t) {
 }
 static void end_group(Group *g, int winner);
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void run_to_end(Self *s, ClackTaskState *t) {
+    s->running = true;
+    if (!_setjmp(s->out)) {
+        t->run(t->env, t->result);
+        /* It has dropped what was its own by now. What is still here was put where others hold it, and is theirs. */
+        while (s->ends) clack_sync_own(s->ends, false);
+    }
+    s->running = false;
+}
+/* What a task leaves behind, however it ended. */
+static void leave_nothing(Self *s) {
+    while (s->ends) clack_sync_drop(s->ends);
+    let_go_from(s, 0);
+    while (s->frames) { Frame *f = s->frames; s->frames = f->up; free(f); }
+    free(s->held);
+    free(s->pending);
+    s->held = NULL; s->pending = NULL; s->held_cap = 0; s->deadline = 0;
+}
+/* For `catch_unwind`: the next task that this thread starts is over when `spawn` comes back, and needs no thread. It is a task like any other:
+ * a panic ends it and nothing else, and what it held is given back. Where the order of threads is simulated it gets one, and in WebAssembly,
+ * where nothing comes back from a panic. */
+void clack_std_task_here(void) {
+#ifndef __wasm__
+    if (!clack_no_real_time) self_make()->here = true;
+#endif
+}
+#ifndef __wasm__
+static void run_here(Self *around, ClackTaskState *t) {
+    Self own = {.task = t, .around = around};
+    /* What the functions around this one have at hand stays as it is, also when they are being left because of a panic. */
+    ClackKept *kept = clack_kept;
+    int panicking = clack_panicking, half_done = clack_half_done;
+    leave_turn();  /* another arm of the same select! does not wait for this one */
+    clack_kept = NULL; clack_panicking = clack_half_done = 0;
+    if (pthread_setspecific(self_key, &own)) clack_fatal("cannot set up tasks");
+    run_to_end(&own, t);
+    if (own.building) { Group *arms = own.building; own.building = NULL; end_group(arms, -2); }
+    leave_nothing(&own);
+    free(t->env);
+    t->env = NULL;
+    if (pthread_setspecific(self_key, around)) clack_fatal("cannot set up tasks");
+    clack_kept = kept; clack_panicking = panicking; clack_half_done = half_done;
+    atomic_store(&t->done, true);  /* nobody else knows of it yet */
+    task_release(t);
+}
+#endif
+
 static void *task_main(void *arg) {
     ClackTaskState *t = arg;
     Self *s = self_make();
@@ -969,23 +1063,10 @@ static void *task_main(void *arg) {
     if (!go) {
         lost(t);
         t->run(t->env, NULL);
-    } else {
-        s->running = true;
-        if (!_setjmp(s->out)) {
-            t->run(t->env, t->result);
-            /* It has dropped what was its own by now. What is still here was put where others hold it, and is theirs. */
-            while (s->ends) clack_sync_own(s->ends, false);
-        }
-        s->running = false;
-    }
+    } else run_to_end(s, t);
     if (s->building) { Group *arms = s->building; s->building = NULL; end_group(arms, -2); }
     clack_thread_ends();
-    while (s->ends) clack_sync_drop(s->ends);
-    let_go_from(s, 0);
-    while (s->frames) { Frame *f = s->frames; s->frames = f->up; free(f); }
-    free(s->held);
-    free(s->pending);
-    s->held = NULL; s->pending = NULL; s->held_cap = 0; s->deadline = 0;
+    leave_nothing(s);
     free(t->env);
     pthread_mutex_lock(&t->done_lock);
     atomic_store(&t->done, true);
@@ -1022,6 +1103,9 @@ ClackTask clack_task_spawn(ClackTaskRun run, const ClackOps *ops, void *env) {
     atomic_init(&t->refs, 2);
     if (pthread_mutex_init(&t->lock, NULL) || pthread_mutex_init(&t->done_lock, NULL) ||
         pthread_cond_init(&t->done_cond, NULL)) clack_fatal("cannot start a task");
+#ifndef __wasm__
+    if (s->here) { s->here = false; run_here(s, t); return (ClackTask){t}; }
+#endif
     Group *g = s->building;
     pthread_attr_t attr;
     pthread_t thread;
@@ -1259,7 +1343,7 @@ static ClackEnd *end_of(Sync *c, int role, uint64_t at) {
     return e;
 }
 static size_t size_of(const Sync *c) { return c->ops ? c->ops->size : 0; }
-static uint8_t *slot(Sync *c, size_t i) { return c->data + (c->head + i) % c->cap * size_of(c); }
+static uint8_t *slot(Sync *c, size_t i) { return c->data + ((c->head + i) & (c->cap - 1)) * size_of(c); }  /* cap: a power of two */
 static void give(Sync *c, void *to, void *value) {
     if (size_of(c)) memcpy(to, value, size_of(c));
     if (c->ops && c->ops->own) c->ops->own(to, false);
@@ -1284,7 +1368,7 @@ ClackEnd *clack_sync_open(ClackSyncKind kind, int64_t room, const ClackOps *ops,
 }
 /* The values that are there, for the last one who could have taken them. */
 static void drop_values(Sync *c, uint8_t *data, size_t cap, size_t head, size_t len) {
-    if (c->ops && c->ops->drop) for (size_t i = 0; i < len; ++i) c->ops->drop(data + (head + i) % cap * size_of(c));
+    if (c->ops && c->ops->drop) for (size_t i = 0; i < len; ++i) c->ops->drop(data + ((head + i) & (cap - 1)) * size_of(c));
     free(data);
 }
 ClackEnd *clack_sync_clone(ClackEnd *e) { return e ? end_of(e->of, e->role, e->at) : NULL; }
@@ -1361,22 +1445,36 @@ static int claimed(Sync *c, bool stoppable) {
     pthread_mutex_lock(&c->lock);
     return 2;
 }
-typedef struct { Waiter w; bool stoppable, again; int64_t until; } Wait;
-static void start(Sync *c, Wait *x, int64_t ms) {
-    *x = (Wait){.w = {NULL, PTHREAD_COND_INITIALIZER, false}, .stoppable = clack_stoppable()};
-    int64_t now = ms > 0 ? clack_time_monotonic_ns() : 0;
-    if (ms > 0) x->until = ms > (INT64_MAX - now) / 1000000 ? INT64_MAX : now + ms * 1000000;
-    if (x->stoppable && ms) op_watch(&c->lock, &x->w.ready);
+/* Most of the time nobody has to wait, so the condition, the clock and the abort are only looked after by the first wait. */
+typedef struct { Waiter w; bool stoppable, again, ready; int64_t ms, until; } Wait;
+static inline void start(Sync *c, Wait *x, int64_t ms) {
+    x->stoppable = clack_stoppable(); x->again = x->ready = false; x->ms = ms; x->until = 0;
     pthread_mutex_lock(&c->lock);
 }
+static int64_t ms_from_now(int64_t ms) {
+    int64_t now = clack_time_monotonic_ns();
+    return ms > (INT64_MAX - now) / 1000000 ? INT64_MAX : now + ms * 1000000;
+}
 static int waits(Sync *c, Wait *x, Line *l) {
+    if (!x->ready) {
+        x->w = (Waiter){NULL, PTHREAD_COND_INITIALIZER, false};
+        if (x->ms > 0) x->until = ms_from_now(x->ms);
+        x->ready = true;
+        if (x->stoppable) {  /* the task's lock comes before that of the channel, so what is there is looked at once more */
+            pthread_mutex_unlock(&c->lock);
+            op_watch(&c->lock, &x->w.ready);
+            pthread_mutex_lock(&c->lock);
+            return CLACK_DONE;
+        }
+    }
     int r = wait_in(l, &c->lock, &x->w, x->stoppable, x->until, x->again);
     x->again = true;
     return r == STOPPED ? CLACK_CUT : r == LATE ? CLACK_NOT_NOW : CLACK_DONE;
 }
-static void finish(Sync *c, Wait *x, int64_t ms) {
+static inline void finish(Sync *c, Wait *x) {
     pthread_mutex_unlock(&c->lock);
-    if (x->stoppable && ms) op_unwatch();
+    if (!x->ready) return;
+    if (x->stoppable) op_unwatch();
     pthread_cond_destroy(&x->w.ready);
 }
 static void room_for_one(Sync *c) {
@@ -1412,7 +1510,7 @@ int clack_sync_send(ClackEnd *e, void *value, int64_t ms) {
             if (c->kind == CLACK_WATCH || (int64_t)c->len == c->room) {  /* the oldest one goes, after the lock is free */
                 old = clack_alloc(size_of(c) ? size_of(c) : 1);
                 if (size_of(c)) memcpy(old, slot(c, 0), size_of(c));
-                c->head = (c->head + 1) % c->cap;
+                c->head = (c->head + 1) & (c->cap - 1);
                 --c->len;
             }
         }
@@ -1424,7 +1522,7 @@ int clack_sync_send(ClackEnd *e, void *value, int64_t ms) {
         else wake_one(&c->readers);
         if (c->kind == CLACK_QUEUE && c->room >= 0 && (int64_t)c->len < c->room) wake_one(&c->writers);
     } else if (x.again && c->room >= 0 && (int64_t)c->len < c->room) wake_one(&c->writers);
-    finish(c, &x, ms);
+    finish(c, &x);
     if (old) drop_values(c, old, 1, 0, 1);
     return r;
 }
@@ -1457,14 +1555,14 @@ int clack_sync_recv(ClackEnd *e, void *out, int64_t ms, uint64_t *lagged) {
         } else {
             if (size_of(c)) memcpy(out, slot(c, 0), size_of(c));
             if (c->ops && c->ops->own) c->ops->own(out, true);
-            c->head = (c->head + 1) % c->cap;
+            c->head = (c->head + 1) & (c->cap - 1);
             --c->len;
             if (c->room >= 0) wake_one(&c->writers);
         }
         break;
     }
     if (!each && c->len) wake_one(&c->readers);  /* what this one does not take is for the next */
-    finish(c, &x, ms);
+    finish(c, &x);
     return r;
 }
 int clack_sync_changed(ClackEnd *e) {
@@ -1485,7 +1583,7 @@ int clack_sync_changed(ClackEnd *e) {
         if (!r) e->at = c->count;
         break;
     }
-    finish(c, &x, -1);
+    finish(c, &x);
     return r;
 }
 bool clack_sync_unseen(ClackEnd *e) {
@@ -1525,7 +1623,7 @@ int clack_sync_acquire(ClackEnd *e, int64_t permits, int64_t ms, ClackEnd **perm
         *permit = end_of(c, PERMIT, (uint64_t)permits);
     }
     if (c->permits > 0) wake_one(&c->readers);
-    finish(c, &x, ms);
+    finish(c, &x);
     return r;
 }
 void clack_sync_permits(ClackEnd *e, int64_t more) {

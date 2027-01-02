@@ -84,7 +84,7 @@ What a channel carries is told by the first thing that is sent, also from inside
 
 ## Waiting points
 
-A task is stopped, by `abort` or because time is up, only where it waits: at `.await`, and in `sleep_ms`, `channel_recv`, `send`, `recv`, `acquire` and `changed` of the channels above, `net::read`, `write`, `tcp_accept`, `tcp_connect`, `process::run`, `run_timeout`, `pipe_read_line`, `pipe_wait`, `http` requests, and waiting for another task. It leaves there: nothing after that point runs, and what it holds is released. A `std::sync` mutex it still held is unlocked, also after a panic, and is not poisoned. A request that is stopped is dropped, and a program started with `process::run` or `run_timeout` is ended.
+A task is stopped, by `abort` or because time is up, only where it waits: at `.await`, and in `sleep_ms`, `channel_recv`, `channel_recv_timeout`, `send`, `recv`, `acquire` and `changed` of the channels above, `net::read`, `write`, `tcp_accept`, `tcp_connect`, `process::run`, `run_timeout`, `pipe_read_line`, `pipe_wait`, `http` requests, and waiting for another task. It leaves there: nothing after that point runs, and what it holds is released. A `std::sync` mutex it still held is unlocked, also after a panic, and is not poisoned. A request that is stopped is dropped, and a program started with `process::run` or `run_timeout` is ended.
 
 ## Where it differs from tokio
 

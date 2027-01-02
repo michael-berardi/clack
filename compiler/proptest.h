@@ -27,7 +27,7 @@ static bool can_make(CG *g,Text t,Text *why,Within *up) {
     if (*t=='&' || clack_is_sync_type(t) || generic(t,"JoinHandle")) return no_make(g,why,t);
     for (Within *w=up;w;w=w->up) if (eq(w->type,t)) return true;
     Within here={t,up};
-    if (generic(t,"Vec") || generic(t,"Option")) return can_make(g,arg(g,t,0),why,&here);
+    if (generic(t,"Vec") || is_arr(t) || generic(t,"Option")) return can_make(g,arg(g,t,0),why,&here);
     if (generic(t,"Map")) return can_make(g,elem(g,t),why,&here);
     if (generic(t,"Tuple") || result(t)) { for (int i=0;arg(g,t,i);i++) if (!can_make(g,arg(g,t,i),why,&here)) return false; return true; }
     Item *it=user_type(g,t);
@@ -220,7 +220,10 @@ static Text maker(CG *g,Text t) {
     line(g,"static %s %s(ClackDraw *d, int knob) {",ct,name); g->indent++;
     line(g,"%s out = {0}; (void)knob;",ct);
     Item *it=user_type(g,t); int one=one_kind(g,it);
-    if (generic(t,"Vec")) {
+    if (is_arr(t)) {
+        Text et=arg(g,t,0); int64_t n=arr_len(g,t);
+        line(g,"for (size_t i = 0; i < (size_t)%lld; ++i) out.data[i] = %s;",(long long)n,make(g,et,NULL,NULL));
+    } else if (generic(t,"Vec")) {
         Text et=arg(g,t,0),n=arg(g,t,1),ec=storage(g,et);
         line(g,"out = clack_vec_new(sizeof(%s));",ec);
         make_elements(g,t,"knob",n && *n=='#'?fmt(g,"%s",n+1):"-1");

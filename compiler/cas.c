@@ -232,18 +232,20 @@ void clack_spawn_all(const char *const *const *args, int n, StrBuf *said, int *s
 #else
     if (n == 1) { status[0] = clack_spawn(args[0], &said[0], 1, verbose); return; }
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    int most = cpus < 1 ? 1 : cpus > 64 ? 64 : (int)cpus, begun = 0;
+    int most = cpus < 1 ? 1 : cpus > 64 ? 64 : (int)cpus, begun = 0, running = 0;
     int *from = calloc((size_t)n, sizeof(*from));
     pid_t *pids = calloc((size_t)n, sizeof(*pids));
     if (!from || !pids) { fputs("clack: out of memory\n", stderr); exit(1); }
+    for (int i = 0; i < n; ++i) status[i] = 127;
     fflush(NULL);
-    for (int done = 0; done < n; ++done) {
-        for (; begun < n && begun < done + most; ++begun) {
+    char buf[8192];
+    while (begun < n || running > 0) {
+        while (begun < n && running < most) {
             const char *const *argv = args[begun];
             int fd[2];
             if (verbose) { for (int i = 0; argv[i]; ++i) fprintf(stderr, "%s%s", i ? " " : "+ ", argv[i]); fputc('\n', stderr); fflush(stderr); }
             pids[begun] = -1;
-            if (pipe(fd)) continue;
+            if (pipe(fd)) { ++begun; continue; }
             fcntl(fd[0], F_SETFD, FD_CLOEXEC); fcntl(fd[1], F_SETFD, FD_CLOEXEC);
             if (!(pids[begun] = fork())) {
                 if (dup2(fd[1], STDOUT_FILENO) < 0 || dup2(fd[1], STDERR_FILENO) < 0) _exit(127);
@@ -251,27 +253,29 @@ void clack_spawn_all(const char *const *const *args, int n, StrBuf *said, int *s
                 _exit(errno == ENOENT ? 127 : 126);
             }
             close(fd[1]);
+            if (pids[begun] < 0) { close(fd[0]); ++begun; continue; }
             from[begun] = fd[0];
+            ++begun; ++running;
         }
-        status[done] = 127;
-        if (pids[done] < 0) { if (from[done]) close(from[done]); continue; }
-        /* What all of them print is taken as it comes: one that fills its pipe would wait until it is its turn. */
-        char buf[8192];
-        while (from[done] > 0) {
-            struct pollfd wait[64];
-            int which[64], k = 0;
-            for (int i = done; i < begun; ++i) if (pids[i] > 0 && from[i] > 0) { wait[k] = (struct pollfd){ .fd = from[i], .events = POLLIN }; which[k++] = i; }
-            if (poll(wait, (nfds_t)k, -1) < 0) { if (errno == EINTR) continue; break; }
-            for (int j = 0; j < k; ++j) if (wait[j].revents) {
-                ssize_t got = read(wait[j].fd, buf, sizeof(buf));
-                if (got < 0 && errno == EINTR) continue;
-                if (got > 0) sb_push_len(&said[which[j]], buf, (size_t)got);
-                else { close(wait[j].fd); from[which[j]] = 0; }
+        if (running <= 0) break;
+        struct pollfd wait[64];
+        int which[64], k = 0;
+        for (int i = 0; i < begun; ++i) if (pids[i] > 0 && from[i] > 0) { wait[k] = (struct pollfd){ .fd = from[i], .events = POLLIN }; which[k++] = i; }
+        if (!k) break;
+        if (poll(wait, (nfds_t)k, -1) < 0) { if (errno == EINTR) continue; break; }
+        for (int j = 0; j < k; ++j) if (wait[j].revents) {
+            int idx = which[j];
+            ssize_t got = read(wait[j].fd, buf, sizeof(buf));
+            if (got < 0 && errno == EINTR) continue;
+            if (got > 0) sb_push_len(&said[idx], buf, (size_t)got);
+            else {
+                close(wait[j].fd); from[idx] = 0;
+                int how;
+                while (waitpid(pids[idx], &how, 0) < 0) if (errno != EINTR) { how = 127 << 8; break; }
+                status[idx] = WIFEXITED(how) ? WEXITSTATUS(how) : 128 + WTERMSIG(how);
+                pids[idx] = 0; --running;
             }
         }
-        int how;
-        while (waitpid(pids[done], &how, 0) < 0) if (errno != EINTR) { how = 127 << 8; break; }
-        status[done] = WIFEXITED(how) ? WEXITSTATUS(how) : 128 + WTERMSIG(how);
     }
     free(from); free(pids);
 #endif
@@ -703,6 +707,23 @@ bool clack_cas_store_bin(const char *key, const char *src_bin_path,
     char sha[65], sum[PATH_CAP];
     return bin_path(key, out_bin_path, cap, true) && clack_file_size_bytes(src_bin_path) > 0 && clack_sha256_file_hex(src_bin_path, sha) &&
            clack_install_artifact(src_bin_path, out_bin_path, true) && sum_path(key, sum, sizeof(sum)) && clack_write_file_atomic(sum, sha, 64);
+}
+
+static bool obj_path(const char *key, char *out, size_t cap, bool create) {
+    char root[PATH_CAP], name[80];
+    clack_cas_root(root, sizeof(root));
+    if (!is_hex64(key) || !*root || (create && !clack_cas_ensure_dir(root))) return false;
+    snprintf(name, sizeof(name), "obj-%s", key);
+    return join(out, cap, root, name);
+}
+bool clack_cas_lookup_obj(const char *key, char *out_obj_path, size_t cap) {
+    if (!obj_path(key, out_obj_path, cap, false) || !plain_file(out_obj_path, false) || clack_file_size_bytes(out_obj_path) <= 0) return false;
+    clack_cas_used(out_obj_path);
+    return true;
+}
+bool clack_cas_store_obj(const char *key, const char *src_obj_path) {
+    char dst[PATH_CAP];
+    return obj_path(key, dst, sizeof(dst), true) && clack_file_size_bytes(src_obj_path) > 0 && clack_install_artifact(src_obj_path, dst, false);
 }
 
 static bool runtime_at(const char *dir, char *src, char *hdr) {
@@ -1480,7 +1501,7 @@ static bool cache_file(Folder in, const char *name) {
     case LSP: return !strncmp(name, "library-", 8) && strlen(name) > 11 && !strcmp(name + strlen(name) - 3, ".cl");
     case ENTRIES:
         return (!strncmp(name, "bin-", 4) || !strncmp(name, "sym-", 4) || !strncmp(name, "src-", 4) ||
-                !strncmp(name, "sum-", 4) || !strncmp(name, "tst-", 4) || !strncmp(name, "tsl-", 4)) && is_hex64(name + 4);
+                !strncmp(name, "sum-", 4) || !strncmp(name, "tst-", 4) || !strncmp(name, "tsl-", 4) || !strncmp(name, "obj-", 4) || !strncmp(name, "hst-", 4)) && is_hex64(name + 4);
     }
     return false;
 }

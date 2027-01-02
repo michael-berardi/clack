@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CLACK_VERSION "0.11.0"
+#define CLACK_VERSION "0.12.0"
 #define CLACK_SCHEMA_VERSION "1.0.0"
 
 /* ---- Arena Allocator ---- */
@@ -1218,6 +1218,8 @@ bool clack_cas_lookup_bin(const char *key, char *out_bin_path, size_t cap);
 bool clack_cas_is_whole(const char *key, const char *sha);  /* whether that is the hash the program was kept with */
 bool clack_cas_store_bin(const char *key, const char *src_bin_path,
                          char *out_bin_path, size_t cap);
+bool clack_cas_lookup_obj(const char *key, char *out_obj_path, size_t cap);
+bool clack_cas_store_obj(const char *key, const char *src_obj_path);
 CasStats clack_cas_stats(void);
 int clack_cas_gc(const char *max_size, const char *older_than);
 bool clack_cas_use(bool create);  /* until clack_cas_leave() nothing is removed from the cache */

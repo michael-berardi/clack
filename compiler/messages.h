@@ -8,6 +8,7 @@ static bool can_show(CG *g,Text t,int depth) {
     if (empty(t)) return true;
     if (!known(t) || strchr(t,'$')) return false;
     if (depth>8 || string(t) || integer(t) || floating(t) || eq(t,"bool") || eq(t,"Json") || eq(t,"Ordering")) return true;
+    if (is_arr(t)) return can_show(g,arg(g,t,0),depth+1);
     if (generic(t,"Vec") || option(t) || result(t) || generic(t,"Tuple")) {
         for (int i=0;arg(g,t,i);i++) if (!can_show(g,arg(g,t,i),depth+1)) return false;
         return true;

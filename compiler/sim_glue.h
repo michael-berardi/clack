@@ -115,6 +115,7 @@ static const char *const sim_glue=
     "#define clack_chan_new(...) CL_SIM_NEW(6, clack_chan_new(__VA_ARGS__))\n"
     "#define clack_chan_send(...) CL_SIM(\"sends on a channel\", clack_chan_send(__VA_ARGS__))\n"
     "#define clack_chan_recv(...) CL_SIM(\"receives from a channel\", clack_chan_recv(__VA_ARGS__))\n"
+    "#define clack_chan_recv_timeout(...) CL_SIM(\"receives from a channel\", clack_chan_recv_timeout(__VA_ARGS__))\n"
     "#define clack_chan_try_recv(...) CL_SIM(\"looks into a channel\", clack_chan_try_recv(__VA_ARGS__))\n"
     "#define clack_chan_close(...) CL_SIM_(\"closes a channel\", clack_chan_close(__VA_ARGS__))\n"
     "#define clack_chan_drop(...) CL_SIM_(\"drops a channel\", clack_chan_drop(__VA_ARGS__))\n";

@@ -23,15 +23,166 @@
 static pthread_once_t curl_once = PTHREAD_ONCE_INIT;
 static CURLcode curl_init_result;
 
+#ifndef CLACK_OS_WINDOWS
+#define HTTP_POOL_MAX 16
+#define HTTP_POOL_MAX_IDLE_NS (60LL * 1000000000LL)
+typedef struct { CURL *easy; CURLM *multi; int64_t released_ns; } PooledHandle;
+static pthread_mutex_t http_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static PooledHandle http_pool[HTTP_POOL_MAX];
+static size_t http_pool_len, http_active_handles;
+static bool http_shutting_down, http_share_locks_ready;
+static CURLSH *http_share;
+static pthread_mutex_t http_share_locks[CURL_LOCK_DATA_LAST];
+
+static void http_share_lock_cb(CURL *h, curl_lock_data d, curl_lock_access a, void *u) {
+    (void)h; (void)a; (void)u;
+    if ((unsigned)d < CURL_LOCK_DATA_LAST) pthread_mutex_lock(&http_share_locks[d]);
+}
+static void http_share_unlock_cb(CURL *h, curl_lock_data d, void *u) {
+    (void)h; (void)u;
+    if ((unsigned)d < CURL_LOCK_DATA_LAST) pthread_mutex_unlock(&http_share_locks[d]);
+}
+static void http_share_destroy(CURLSH *sh, bool destroy_locks) {
+    if (sh) curl_share_cleanup(sh);
+    if (destroy_locks)
+        for (int i = 0; i < CURL_LOCK_DATA_LAST; ++i) pthread_mutex_destroy(&http_share_locks[i]);
+}
+static void http_destroy_list(PooledHandle *a, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (a[i].easy) {
+            curl_easy_setopt(a[i].easy, CURLOPT_SHARE, NULL);
+            curl_easy_cleanup(a[i].easy);
+        }
+        if (a[i].multi) curl_multi_cleanup(a[i].multi);
+    }
+}
+static size_t http_pool_prune(int64_t now, PooledHandle *stale) {
+    size_t keep = 0, n = 0;
+    for (size_t i = 0; i < http_pool_len; ++i)
+        if (now - http_pool[i].released_ns > HTTP_POOL_MAX_IDLE_NS) stale[n++] = http_pool[i];
+        else http_pool[keep++] = http_pool[i];
+    http_pool_len = keep;
+    return n;
+}
+static void http_pool_teardown(void) {
+    PooledHandle stale[HTTP_POOL_MAX]; size_t n;
+    CURLSH *sh = NULL; bool dl = false;
+    pthread_mutex_lock(&http_pool_lock);
+    http_shutting_down = true;
+    n = http_pool_len; memcpy(stale, http_pool, n * sizeof *stale); http_pool_len = 0;
+    if (n) http_active_handles++;
+    else if (!http_active_handles) { sh = http_share; http_share = NULL; dl = http_share_locks_ready; http_share_locks_ready = false; }
+    pthread_mutex_unlock(&http_pool_lock);
+    if (n) {
+        http_destroy_list(stale, n);
+        pthread_mutex_lock(&http_pool_lock);
+        if (http_active_handles) http_active_handles--;
+        if (!http_active_handles) { sh = http_share; http_share = NULL; dl = http_share_locks_ready; http_share_locks_ready = false; }
+        pthread_mutex_unlock(&http_pool_lock);
+    }
+    http_share_destroy(sh, dl);
+}
+static CURL *http_pool_acquire(bool allow_pool, bool need_multi, CURLM **out_multi, CURLSH **out_share) {
+    *out_multi = NULL; *out_share = NULL;
+    if (!allow_pool) return curl_easy_init();
+    PooledHandle stale[HTTP_POOL_MAX], got = {0};
+    int64_t now = clack_time_monotonic_ns();
+    pthread_mutex_lock(&http_pool_lock);
+    size_t n = http_pool_prune(now, stale);
+    if (!http_shutting_down) {
+        if (http_pool_len) {
+            size_t pick = http_pool_len - 1;
+            for (size_t i = http_pool_len; i-- > 0;) {
+                if (need_multi ? (http_pool[i].multi != NULL) : (http_pool[i].multi == NULL)) {
+                    pick = i;
+                    break;
+                }
+            }
+            got = http_pool[pick];
+            if (pick + 1 < http_pool_len)
+                memmove(http_pool + pick, http_pool + pick + 1, (http_pool_len - pick - 1) * sizeof *http_pool);
+            http_pool_len--;
+            if (!need_multi && got.multi) {
+                stale[n++] = (PooledHandle){NULL, got.multi, 0};
+                got.multi = NULL;
+            }
+        }
+        if (http_share) { *out_share = http_share; http_active_handles++; }
+    }
+    pthread_mutex_unlock(&http_pool_lock);
+    http_destroy_list(stale, n);
+    if (got.easy) { curl_easy_reset(got.easy); *out_multi = got.multi; return got.easy; }
+    return curl_easy_init();
+}
+static void http_pool_release(CURL *easy, CURLM *multi, CURLSH *share, bool reusable, bool need_multi) {
+    PooledHandle stale[HTTP_POOL_MAX + 1]; size_t n = 0;
+    if (easy) curl_easy_setopt(easy, CURLOPT_SHARE, NULL);
+    if (!need_multi && multi) {
+        curl_multi_cleanup(multi);
+        multi = NULL;
+    }
+    if (easy && reusable) curl_easy_reset(easy);
+    else if (easy || multi) { PooledHandle h = {easy, multi, 0}; http_destroy_list(&h, 1); easy = NULL; multi = NULL; }
+    int64_t now = easy ? clack_time_monotonic_ns() : 0;
+    if (easy) {
+        pthread_mutex_lock(&http_pool_lock);
+        if (http_shutting_down) stale[n++] = (PooledHandle){easy, multi, 0};
+        else {
+            n = http_pool_prune(now, stale);
+            if (http_pool_len == HTTP_POOL_MAX) {
+                stale[n++] = http_pool[0];
+                memmove(http_pool, http_pool + 1, (HTTP_POOL_MAX - 1) * sizeof *http_pool);
+                http_pool_len = HTTP_POOL_MAX - 1;
+            }
+            http_pool[http_pool_len++] = (PooledHandle){easy, multi, now};
+        }
+        pthread_mutex_unlock(&http_pool_lock);
+    }
+    http_destroy_list(stale, n);
+    if (share) {
+        CURLSH *sh = NULL; bool dl = false;
+        pthread_mutex_lock(&http_pool_lock);
+        if (http_active_handles) http_active_handles--;
+        if (http_shutting_down && !http_active_handles) {
+            sh = http_share; http_share = NULL;
+            dl = http_share_locks_ready; http_share_locks_ready = false;
+        }
+        pthread_mutex_unlock(&http_pool_lock);
+        http_share_destroy(sh, dl);
+    }
+}
+#else
+static CURL *http_pool_acquire(bool allow_pool, bool need_multi, void **m, void **s) { (void)allow_pool; (void)need_multi; *m = NULL; *s = NULL; return curl_easy_init(); }
+static void http_pool_release(CURL *e, void *m, void *s, bool r, bool need_multi) { (void)m; (void)s; (void)r; (void)need_multi; if (e) curl_easy_cleanup(e); }
+#endif
+
 static void init_curl(void) {
     curl_init_result = curl_global_init(CURL_GLOBAL_DEFAULT);
-    /* No atexit cleanup: tasks and streams may still be in a request while the program ends. */
+#ifndef CLACK_OS_WINDOWS
+    if (curl_init_result == CURLE_OK) {
+        for (int i = 0; i < CURL_LOCK_DATA_LAST; ++i) pthread_mutex_init(&http_share_locks[i], NULL);
+        http_share_locks_ready = true;
+        CURLSH *sh = curl_share_init();
+        if (sh) {
+            if (curl_share_setopt(sh, CURLSHOPT_LOCKFUNC, http_share_lock_cb) == CURLSHE_OK &&
+                curl_share_setopt(sh, CURLSHOPT_UNLOCKFUNC, http_share_unlock_cb) == CURLSHE_OK) {
+                curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+                curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+                http_share = sh;
+            } else {
+                curl_share_cleanup(sh);
+            }
+        }
+        atexit(http_pool_teardown);
+    }
+#endif
+    /* No curl_global_cleanup at exit: detached tasks/streams may still be in flight during exit. */
 }
 
-typedef struct Event {
-    struct Event *next;
-    ClackString json;
-} Event;
+typedef struct EventSlot {
+    ClackString event;
+    ClackString data;
+} EventSlot;
 
 typedef struct Stream {
     struct Stream *next;
@@ -39,7 +190,8 @@ typedef struct Stream {
     pthread_t worker;
     pthread_mutex_t lock;
     pthread_cond_t ready;
-    Event *head, *tail;
+    EventSlot *ring;
+    size_t ring_cap, ring_head, ring_len;
     size_t readers;
     atomic_bool cancel;
     atomic_bool idle_timed_out;
@@ -217,44 +369,59 @@ static size_t receive_header(char *ptr, size_t size, size_t count, void *arg) {
     return n;
 }
 
-static void enqueue_event(Stream *s) {
-    ClackJson *event = clack_json_object();
-    clack_json_object_set(event, LIT("event"), clack_json_str(s->event.len ? s->event : LIT("message")));
-    clack_json_object_set(event, LIT("data"), clack_json_str(s->data));
-    Event *node = clack_alloc(sizeof *node);
-    *node = (Event){NULL, clack_json_stringify(event)};
-    clack_json_free(event);
+#define SSE_BATCH 64
+static void flush_events(Stream *s, EventSlot *batch, size_t *bn) {
+    size_t count = *bn;
+    if (!count) return;
     pthread_mutex_lock(&s->lock);
-    if (s->tail) s->tail->next = node;
-    else s->head = node;
-    s->tail = node;
+    if (count > SIZE_MAX - s->ring_len || s->ring_len + count > (SIZE_MAX / sizeof(EventSlot)) / 2) {
+        pthread_mutex_unlock(&s->lock);
+        clack_panic("SSE queue overflow", __FILE__, __LINE__);
+    }
+    size_t need = s->ring_len + count;
+    if (need > s->ring_cap) {
+        size_t ncap = s->ring_cap ? s->ring_cap * 2 : 64;
+        while (ncap < need) ncap *= 2;
+        EventSlot *nr = clack_alloc(ncap * sizeof(EventSlot));
+        for (size_t i = 0; i < s->ring_len; ++i) nr[i] = s->ring[(s->ring_head + i) & (s->ring_cap - 1)];
+        free(s->ring);
+        s->ring = nr; s->ring_cap = ncap; s->ring_head = 0;
+    }
+    size_t mask = s->ring_cap - 1;
+    for (size_t i = 0; i < count; ++i) s->ring[(s->ring_head + s->ring_len + i) & mask] = batch[i];
+    s->ring_len += count;
+    *bn = 0;
     pthread_cond_broadcast(&s->ready);
     pthread_mutex_unlock(&s->lock);
 }
 
-static void sse_line(Stream *s) {
-    ClackString line = s->line;
-    if (s->first_line && clack_str_starts_with(line, LIT("\xef\xbb\xbf"))) {
-        line.data += 3;
-        line.len -= 3;
-    }
+static void sse_line(Stream *s, const char *p, size_t len, EventSlot *batch, size_t *bn) {
+    if (s->first_line && len >= 3 && (unsigned char)p[0] == 0xef &&
+        (unsigned char)p[1] == 0xbb && (unsigned char)p[2] == 0xbf) { p += 3; len -= 3; }
     s->first_line = false;
-    if (!line.len) {
-        if (s->have_data) enqueue_event(s);
+    if (!len) {
+        if (s->have_data) {
+            ClackString ev = s->event.len ? s->event : LIT("message");
+            if (s->event.len) { clack_str_fix_utf8(&ev); s->event = clack_str_new(); }
+            ClackString data = s->data.len ? s->data : clack_str_new();
+            if (s->data.len) { clack_str_fix_utf8(&data); s->data = clack_str_new(); }
+            batch[(*bn)++] = (EventSlot){ev, data};
+            if (*bn == SSE_BATCH) flush_events(s, batch, bn);
+        }
         s->event.len = s->data.len = 0;
         s->have_data = false;
         return;
     }
-    char *colon = memchr(line.data, ':', line.len);
-    size_t keylen = colon ? (size_t)(colon - line.data) : line.len;
+    const char *colon = memchr(p, ':', len);
+    size_t keylen = colon ? (size_t)(colon - p) : len;
     size_t pos = keylen + (colon != NULL);
-    if (pos < line.len && line.data[pos] == ' ') ++pos;
-    if (keylen == 5 && !memcmp(line.data, "event", 5)) {
+    if (pos < len && p[pos] == ' ') ++pos;
+    if (keylen == 5 && !memcmp(p, "event", 5)) {
         s->event.len = 0;
-        clack_str_push_len(&s->event, line.data + pos, line.len - pos);
-    } else if (keylen == 4 && !memcmp(line.data, "data", 4)) {
+        clack_str_push_len(&s->event, p + pos, len - pos);
+    } else if (keylen == 4 && !memcmp(p, "data", 4)) {
         if (s->have_data) clack_str_push_char(&s->data, '\n');
-        clack_str_push_len(&s->data, line.data + pos, line.len - pos);
+        clack_str_push_len(&s->data, p + pos, len - pos);
         s->have_data = true;
     }
 }
@@ -299,15 +466,28 @@ static size_t receive_body(char *ptr, size_t size, size_t count, void *arg) {
         clack_str_push_len(&t->response.body, ptr, n);
         return n;
     }
-    /* Parse across arbitrary callback boundaries, including split CRLF. */
-    for (size_t i = 0; i < n; ++i) {
-        char c = ptr[i];
-        if (c == '\r' || c == '\n') {
-            if (!(s->after_cr && c == '\n')) sse_line(s);
-            s->line.len = 0;
-        } else clack_str_push_char(&s->line, c);
-        s->after_cr = c == '\r';
+    EventSlot batch[SSE_BATCH];
+    size_t bn = 0, i = 0;
+    while (i < n) {
+        if (s->after_cr) { s->after_cr = false; if (ptr[i] == '\n') { ++i; continue; } }
+        size_t start = i;
+        const char *nl = memchr(ptr + start, '\n', n - start);
+        size_t limit = nl ? (size_t)(nl - (ptr + start)) : (n - start);
+        const char *cr = memchr(ptr + start, '\r', limit);
+        i = cr ? (size_t)(cr - ptr) : nl ? (size_t)(nl - ptr) : n;
+        if (i < n) {
+            size_t seg = i - start;
+            if (!s->line.len) sse_line(s, ptr + start, seg, batch, &bn);
+            else {
+                if (seg) clack_str_push_len(&s->line, ptr + start, seg);
+                sse_line(s, s->line.data, s->line.len, batch, &bn);
+                s->line.len = 0;
+            }
+            s->after_cr = (ptr[i] == '\r');
+            ++i;
+        } else clack_str_push_len(&s->line, ptr + start, n - start);
     }
+    flush_events(s, batch, &bn);
     return n;
 }
 
@@ -421,9 +601,15 @@ static const char *error_kind(CURLcode res) {
 }
 
 /* In a task, or under task::timeout, the transfer is watched so that it can be given up at once. */
-static CURLcode transfer(CURL *easy, Stream *stream, bool *stopped) {
+static CURLcode transfer(CURL *easy, Stream *stream, bool *stopped,
+#ifndef CLACK_OS_WINDOWS
+                         CURLM **pooled_multi
+#else
+                         void **pooled_multi
+#endif
+) {
 #ifdef CLACK_OS_WINDOWS
-    (void)stream;
+    (void)stream; (void)pooled_multi;
     CURLcode done = curl_easy_perform(easy);
     *stopped = easy->stopped;
     return done;
@@ -431,9 +617,11 @@ static CURLcode transfer(CURL *easy, Stream *stream, bool *stopped) {
     bool stoppable = clack_stoppable();
     bool watch_idle = stream && stream->timeout_ms > 0;
     if (stoppable || watch_idle) {
-        CURLM *multi = curl_multi_init();
+        CURLM *multi = (pooled_multi && *pooled_multi) ? *pooled_multi : curl_multi_init();
+        bool own_multi = !pooled_multi;
+        if (pooled_multi && !*pooled_multi) *pooled_multi = multi;
         if (!multi || curl_multi_add_handle(multi, easy) != CURLM_OK) {
-            if (multi) curl_multi_cleanup(multi);
+            if (multi && own_multi) curl_multi_cleanup(multi);
             return CURLE_FAILED_INIT;
         }
         CURLcode result = CURLE_FAILED_INIT;
@@ -464,12 +652,12 @@ static CURLcode transfer(CURL *easy, Stream *stream, bool *stopped) {
         while ((message = curl_multi_info_read(multi, &pending)))
             if (message->msg == CURLMSG_DONE) result = message->data.result;
         curl_multi_remove_handle(multi, easy);
-        curl_multi_cleanup(multi);
+        if (own_multi) curl_multi_cleanup(multi);
         return *stopped ? CURLE_ABORTED_BY_CALLBACK : result;
     }
     return curl_easy_perform(easy);
 #else
-    (void)stream;
+    (void)stream; (void)pooled_multi;
     return curl_easy_perform(easy);
 #endif
 }
@@ -507,15 +695,29 @@ static ClackHttpResponse perform(ClackString method, ClackString url, Headers he
     ClackString full = clack_str_clone(url), fields = clack_str_new();
     const char *error = NULL, *kind = "invalid";
     bool stopped = false;
+    bool allow_pool = (o->resolve == NULL);
+    bool need_multi = false;
+#if !defined(CLACK_OS_WINDOWS) && LIBCURL_VERSION_NUM >= 0x074200
+    need_multi = clack_stoppable() || (stream && stream->timeout_ms > 0);
+#endif
+#ifndef CLACK_OS_WINDOWS
+    CURLSH *share = NULL;
+    CURLM *multi = NULL;
+#else
+    void *share = NULL, *multi = NULL;
+#endif
     CURLcode res = curl_init_result;
     if (res != CURLE_OK) goto done;
     if (headers.error) { error = headers.error; goto done; }
-    t.easy = curl_easy_init();
+    t.easy = http_pool_acquire(allow_pool, need_multi, &multi, &share);
     if (!t.easy) { res = CURLE_FAILED_INIT; goto done; }
 #define SETOPT(key, value) do { \
     res = curl_easy_setopt(t.easy, CURLOPT_##key, value); \
     if (res != CURLE_OK) goto done; \
 } while (0)
+#ifndef CLACK_OS_WINDOWS
+    if (share) SETOPT(SHARE, share);
+#endif
     SETOPT(NOSIGNAL, 1L);
     SETOPT(SOCKOPTFUNCTION, own_socket);
 #if LIBCURL_VERSION_NUM >= 0x075500
@@ -620,7 +822,7 @@ static ClackHttpResponse perform(ClackString method, ClackString url, Headers he
         SETOPT(NOPROGRESS, 0L);
     }
 #undef SETOPT
-    res = transfer(t.easy, stream, &stopped);
+    res = transfer(t.easy, stream, &stopped, allow_pool ? &multi : NULL);
     if (stream && atomic_load(&stream->idle_timed_out) && (res == CURLE_ABORTED_BY_CALLBACK || res == CURLE_WRITE_ERROR)) res = CURLE_OPERATION_TIMEDOUT;
     long status = 0;
     curl_easy_getinfo(t.easy, CURLINFO_RESPONSE_CODE, &status);
@@ -636,7 +838,8 @@ done:
         }
     }
     free(t.part);
-    if (t.easy) curl_easy_cleanup(t.easy);
+    bool reusable = allow_pool && !error && res == CURLE_OK && !stopped && !t.too_large && !t.write_failed;
+    http_pool_release(t.easy, multi, share, reusable, need_multi);
     curl_slist_free_all(list);
     curl_slist_free_all(resolve);
     clack_str_drop(&full);
@@ -784,9 +987,9 @@ int64_t clack_http_sse_open(ClackString method, ClackString url, ClackString hea
     return id;
 }
 
-bool clack_http_sse_next(int64_t handle, ClackString *out) {
-    if (!out) return false;
-    *out = (ClackString){0};
+static bool sse_pop_event(int64_t handle, ClackString *out_event, ClackString *out_data) {
+    if (out_event) *out_event = (ClackString){0};
+    if (out_data) *out_data = (ClackString){0};
     Stream *s = stream_lock(handle, false);
     if (!s) return false;
     ++s->readers;
@@ -799,7 +1002,7 @@ bool clack_http_sse_next(int64_t handle, ClackString *out) {
     bool received = false;
     for (;;) {
         if (atomic_load(&s->cancel)) break;
-        if (s->head) {
+        if (s->ring_len) {
             int may = !stoppable ? 1 : clack_stopped() ? 0 : clack_stop_ops->claim();
             if (may != 2) { received = may == 1; break; }
             pthread_mutex_unlock(&s->lock);
@@ -809,12 +1012,11 @@ bool clack_http_sse_next(int64_t handle, ClackString *out) {
         else if (!stoppable) pthread_cond_wait(&s->ready, &s->lock);
         else if (!clack_stop_ops->cond_wait(&s->ready, &s->lock, 0)) break;
     }
+    EventSlot slot = {{0}, {0}};
     if (received) {
-        Event *node = s->head;
-        s->head = node->next;
-        if (!s->head) s->tail = NULL;
-        *out = node->json;
-        free(node);
+        slot = s->ring[s->ring_head];
+        s->ring_head = (s->ring_head + 1) & (s->ring_cap - 1);
+        s->ring_len--;
     }
     if (stoppable) {  /* this reader still counts, so the stream stays */
         pthread_mutex_unlock(&s->lock);
@@ -823,7 +1025,37 @@ bool clack_http_sse_next(int64_t handle, ClackString *out) {
     }
     if (!--s->readers && atomic_load(&s->cancel)) pthread_cond_broadcast(&s->ready);
     pthread_mutex_unlock(&s->lock);
-    return received;
+    if (!received) return false;
+    if (out_event) *out_event = slot.event;
+    else clack_str_drop(&slot.event);
+    if (out_data) *out_data = slot.data;
+    else clack_str_drop(&slot.data);
+    return true;
+}
+
+bool clack_http_sse_next_event(int64_t handle, ClackString *out_event, ClackString *out_data) {
+    if (!out_event || !out_data) return false;
+    return sse_pop_event(handle, out_event, out_data);
+}
+
+bool clack_http_sse_next_data(int64_t handle, ClackString *out_data) {
+    if (!out_data) return false;
+    return sse_pop_event(handle, NULL, out_data);
+}
+
+bool clack_http_sse_next(int64_t handle, ClackString *out) {
+    if (!out) return false;
+    *out = (ClackString){0};
+    ClackString ev = {0}, data = {0};
+    if (!sse_pop_event(handle, &ev, &data)) return false;
+    ClackJson *event = clack_json_object();
+    clack_json_object_set(event, LIT("event"), clack_json_str(ev));
+    clack_json_object_set(event, LIT("data"), clack_json_str(data));
+    *out = clack_json_stringify(event);
+    clack_json_free(event);
+    clack_str_drop(&ev);
+    clack_str_drop(&data);
+    return true;
 }
 
 int64_t clack_http_sse_status(int64_t handle) {
@@ -858,12 +1090,12 @@ void clack_http_sse_close(int64_t handle) {
     while (s->readers) pthread_cond_wait(&s->ready, &s->lock);
     pthread_mutex_unlock(&s->lock);
     pthread_join(s->worker, NULL);
-    while (s->head) {
-        Event *node = s->head;
-        s->head = node->next;
-        clack_str_drop(&node->json);
-        free(node);
+    for (size_t i = 0; i < s->ring_len; ++i) {
+        EventSlot *slot = &s->ring[(s->ring_head + i) & (s->ring_cap - 1)];
+        clack_str_drop(&slot->event);
+        clack_str_drop(&slot->data);
     }
+    free(s->ring);
     clack_str_drop(&s->error);
     clack_str_drop(&s->headers_json);
     pthread_cond_destroy(&s->ready);

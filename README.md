@@ -2,7 +2,7 @@
 
 Native speed, memory safety, and compile-time contract proofs — with no garbage collector and no lifetime annotations.
 
-**#1 in 23 of 23 benchmarks** against C, Rust, Go, Swift, and Blood. **64× faster release rebuilds** than Rust LTO. **68 KiB** stripped JSON binaries.
+**Fastest in 22 of 23 benchmarks** (tied with C in 1, behind in 0) against C, Rust, Go, and Swift. **59× faster release rebuilds** than Rust LTO. **68 KiB** stripped JSON binaries.
 
 [Website](https://paretocybernetics.com/projects/clack/) · [Benchmarks](docs/guide.md#measured) · [Guide](docs/guide.md) · [Examples](examples) · [Releases](https://github.com/michael-berardi/clack/releases) · [Changelog](CHANGELOG.md)
 
@@ -23,18 +23,18 @@ Tests only check the inputs you remembered to write. Clack proves your function 
 
 ## Benchmarks
 
-50,000 iterations of JSON parsing, canonical serialization, and SHA-256 hashing (`json_sha256_cli`), measured stock on Apple silicon (Clack 0.10.0, December 2026): <!-- audit: older clack -->
+50,000 iterations of JSON parsing, canonical serialization, and SHA-256 hashing (`json_sha256_cli`), measured stock on Apple silicon (Clack 0.12.0, January 2027):
 
 | Language | Runtime | Peak RSS | Release rebuild | Stripped binary |
 |---|---:|---:|---:|---:|
-| **Clack 0.10.0** <!-- audit: older clack --> | **10.9 ms** | **2.0 MiB** | **28.4 ms** | **68.1 KiB** |
-| Rust LTO | 28.6 ms (2.6× slower) | 2.1 MiB | 1,826 ms (64× slower) | 344 KiB (5× larger) |
-| Go | 110 ms (10× slower) | 12.6 MiB | 144 ms (5× slower) | 2.5 MiB (38× larger) |
-| Node.js | 129 ms (12× slower) | 47.4 MiB | — | — |
-| Python | 132 ms (12× slower) | 17.2 MiB | — | — |
+| **Clack 0.12.0** | **10.9 ms** | **1.9 MiB** | **28.3 ms** | **68.2 KiB** |
+| Rust LTO | 26.5 ms (2.4× slower) | 2.1 MiB | 1,668 ms (59× slower) | 344 KiB (5× larger) |
+| Go | 91.7 ms (8.4× slower) | 12.1 MiB | 131 ms (4.6× slower) | 2.5 MiB (38× larger) |
+| Node.js | 122 ms (11× slower) | 47.7 MiB | — | — |
+| Python | 121 ms (11× slower) | 17.4 MiB | — | — |
 
-- **23 of 23 wins:** #1 across all 23 programs against C, Rust, Go, Swift, and Blood on both CPU time and hardware cycles, with 35 KB release binaries on Apple silicon.
-- **Instant compiles:** A cold compile finishes in **21 ms** (vs. 41 ms in C and 69 ms in Rust).
+- **Fastest or tied in 23 of 23 benchmarks:** First in 22 of 23 programs and level with C (within 1%) in 1 against C, Rust, Go, and Swift on CPU time (behind in 0), with small release binaries from 35 KB on Apple silicon.
+- **Instant compiles:** A cold compile finishes in **20 ms** (vs. 38 ms in C and 64 ms in Rust).
 - **4× faster package installs than Bun:** Installing 200 packages from a local registry takes **52 ms** (vs. 211 ms for Bun), with zero install scripts executed and tampered hashes rejected.
 
 [Full methodology, hardware specs, and raw results](docs/guide.md#measured) · [Package manager benchmarks](docs/packages.md)

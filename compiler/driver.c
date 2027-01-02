@@ -1261,18 +1261,67 @@ static bool build_alone(Build *b, const char *result, const char *dwarf, int opt
     if (opt >= 2 && strstr(b->target, "darwin") && !strstr(b->target, "x86_64") && strstr(b->version, "clang")) { argv[n++] = "-mllvm"; argv[n++] = "-misched-cluster=0"; }
     if (strstr(b->target, "aarch64") && strstr(b->target, "linux")) argv[n++] = "-mno-outline-atomics";  /* gcc's helpers are in a library of its own */
     argv[n++] = "-c";
-    for (int i = 0; i < parts; ++i) {
-        const char *own[] = {program_part(b, i, "c"), "-o", program_part(b, i, "o"), NULL};
-        jobs[i] = arena_alloc(&b->arena, sizeof(argv) + sizeof(own));
-        memcpy(jobs[i], argv, sizeof(*argv) * (size_t)n); memcpy(jobs[i] + n, own, sizeof(own));
+    bool unit_cache = !b->req->no_cache && parts > 1 && !dwarf && !b->pgo_gen && !b->req->pgo_use;
+    char (*ukeys)[65] = unit_cache ? arena_alloc(&b->arena, (size_t)parts * 65) : NULL;
+    char **obj_paths = arena_alloc(&b->arena, sizeof(*obj_paths) * (size_t)parts);
+    int *miss = arena_alloc(&b->arena, sizeof(int) * (size_t)parts);
+    size_t *msize = arena_alloc(&b->arena, sizeof(size_t) * (size_t)parts);
+    int nmiss = 0;
+    char base_sha[65] = "";
+    if (unit_cache) {
+        StrBuf bk; sb_init(&bk);
+        sb_printf(&bk, "clack-unit-obj-v1\n%s\n%s\n%d\n", b->version, b->target, opt);
+        for (int a = 0; a < n; ++a) if (strncmp(argv[a], "-ffile-prefix-map=", 18)) { sb_push_str(&bk, argv[a]); sb_push_char(&bk, '\0'); }
+        clack_cc_env_key(&bk);  /* SDKROOT, CPATH and the like change what the same C gives */
+        sb_push_len(&bk, (const char *)header, hlen);
+        clack_sha256_hex_buf((const uint8_t *)bk.data, bk.len, base_sha);
+        sb_free(&bk);
     }
-    if (!tools(b, jobs, parts, true)) return false;
+    for (int i = 0; i < parts; ++i) {
+        const char *cpath = program_part(b, i, "c");
+        const char *opath = program_part(b, i, "o");
+        obj_paths[i] = (char *)opath;
+        if (unit_cache) {
+            char csha[65], kbuf[140], hit[PATH_CAP];
+            size_t clen = 0;
+            char *cdata = clack_read_file_all(cpath, &clen);
+            if (cdata) {
+                clack_sha256_hex_buf((const uint8_t *)cdata, clen, csha);
+                free(cdata);
+                snprintf(kbuf, sizeof(kbuf), "%s:%s", base_sha, csha);
+                clack_sha256_hex_buf((const uint8_t *)kbuf, strlen(kbuf), ukeys[i]);
+                if (clack_cas_lookup_obj(ukeys[i], hit, sizeof(hit))) {
+                    obj_paths[i] = arena_strdup(&b->arena, hit);
+                    continue;
+                }
+                msize[nmiss] = clen;
+            } else { ukeys[i][0] = 0; msize[nmiss] = 0; }
+        } else {
+            int64_t sz = clack_file_size_bytes(cpath);
+            msize[nmiss] = sz > 0 ? (size_t)sz : 0;
+        }
+        miss[nmiss++] = i;
+    }
+    /* Longest-processing-time-first scheduling cuts multi-unit tail latency. */
+    for (int a = 1; a < nmiss; ++a) {
+        int ki = miss[a]; size_t ks = msize[a]; int j = a - 1;
+        while (j >= 0 && msize[j] < ks) { miss[j + 1] = miss[j]; msize[j + 1] = msize[j]; --j; }
+        miss[j + 1] = ki; msize[j + 1] = ks;
+    }
+    for (int m = 0; m < nmiss; ++m) {
+        int i = miss[m];
+        const char *own[] = {program_part(b, i, "c"), "-o", program_part(b, i, "o"), NULL};
+        jobs[m] = arena_alloc(&b->arena, sizeof(argv) + sizeof(own));
+        memcpy(jobs[m], argv, sizeof(*argv) * (size_t)n); memcpy(jobs[m] + n, own, sizeof(own));
+    }
+    if (nmiss > 0 && !tools(b, jobs, nmiss, true)) return false;
+    if (unit_cache) for (int m = 0; m < nmiss; ++m) if (ukeys[miss[m]][0]) clack_cas_store_obj(ukeys[miss[m]], program_part(b, miss[m], "o"));
     LinkInput *in = arena_alloc(&b->arena, sizeof(*in) * (size_t)(parts + b->prebuilt_count));
     char **text = arena_alloc(&b->arena, sizeof(*text) * (size_t)parts);
     bool ok = true;
     for (int i = 0; i < parts; ++i) {
         size_t len = 0;
-        ok = (text[i] = clack_read_file_all(program_part(b, i, "o"), &len)) && ok;
+        ok = (text[i] = clack_read_file_all(obj_paths[i], &len)) && ok;
         in[i] = (LinkInput){.data = (const uint8_t *)text[i], .len = len, .name = "program"};
     }
     if (b->prebuilt_count) memcpy(in + parts, b->prebuilt + 1, sizeof(*in) * (size_t)b->prebuilt_count);
@@ -2078,6 +2127,292 @@ static bool starts_here(const char *target) {
     return false;
 }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+/* What build.sh made of the runtime that is linked into clack-host. Without it there is no clack-host that fits this compiler. */
+#ifndef CLACK_HOST_ABI_SHA
+#define CLACK_HOST_ABI_SHA ""
+#endif
+
+static bool find_clack_host(char *out, size_t cap) {
+    char exe[PATH_CAP];
+    if (!clack_executable_path(exe, sizeof(exe))) return false;
+    char *slash = strrchr(exe, '/');
+    if (!slash) return false;
+    size_t dir_len = (size_t)(slash - exe);
+    if (dir_len + sizeof("/clack-host") > cap) return false;
+    memcpy(out, exe, dir_len);
+    memcpy(out + dir_len, "/clack-host", sizeof("/clack-host"));
+    return clack_is_file(out) && access(out, X_OK) == 0;
+}
+
+static bool host_eligible_req(const BuildRequest *r, const char *target, bool test, bool bench,
+                              char *host_path, size_t host_cap) {
+    if (r->release || r->opt_size || r->no_opt || r->gpu || test || bench || r->output_path ||
+        r->pgo_train || r->pgo_use || r->evidence_path || r->facts_path ||
+        r->header_out_path || r->antt_out_dir || r->strip_binary) return false;
+    if (!target || !eq(target, clack_default_target())) return false;
+    const char *runner = getenv("CLACK_RUNNER");
+    if (runner && runner[strspn(runner, " \t\r\n")]) return false;
+    const char *no_host = getenv("CLACK_NO_HOST");
+    if (no_host && *no_host && !eq(no_host, "0")) return false;
+    const char *linker = getenv("CLACK_LINKER");
+    if (linker && *linker) return false;
+    const char *root = getenv("CLACK_ROOT_DIR");  /* another runtime than the one in clack-host */
+    if (root && *root) return false;
+    if (!*CLACK_HOST_ABI_SHA) return false;
+    return find_clack_host(host_path, host_cap);
+}
+
+static char *host_answer_path(Build *b) {
+    char root[PATH_CAP];
+    clack_cas_root(root, sizeof(root));
+    return join(&b->arena, root, concat(&b->arena, "hst-", b->question));
+}
+
+static bool host_answered(Build *b, char *obj_out, size_t obj_cap) {
+    size_t len = 0;
+    char *text = *b->question ? clack_read_file_all(host_answer_path(b), &len) : NULL, sha[65];
+    bool ok = text && len > 65 && text[64] == '\n';
+    for (char *line = ok ? text + 65 : NULL; ok && *line; ) {
+        char *end = strchr(line, '\n');
+        if (!end || end - line < 66) { ok = false; break; }
+        *end = 0;
+        ok = *line == '-' ? !clack_file_exists(line + 66)
+                          : clack_sha256_file_hex(line + 66, sha) && !strncmp(sha, line + 1, 64);
+        line = end + 1;
+    }
+    if (ok) {
+        char obj_key[65];
+        memcpy(obj_key, text, 64);
+        obj_key[64] = 0;
+        ok = clack_cas_lookup_obj(obj_key, obj_out, obj_cap);
+    }
+    if (ok) clack_cas_used(host_answer_path(b));
+    free(text);
+    return ok;
+}
+
+static void host_remember(Build *b, const char *obj_key) {
+    if (!*b->question || !obj_key || !*obj_key || b->diags.count || clack_cfg.read_outside) return;
+    StrBuf s = {0};
+    sb_printf(&s, "%s\n", obj_key);
+    for (int i = 0; i < b->ss.count; ++i)
+        if (!b->ss.files[i].in_memory) sb_printf(&s, "+%s %s\n", b->ss.files[i].sha256, b->ss.files[i].path);
+    for (int i = 0; i < b->ss.missing_count; ++i)
+        sb_printf(&s, "-%064d %s\n", 0, b->ss.missing[i]);
+    clack_write_file_atomic(host_answer_path(b), s.data, s.len);
+    sb_free(&s);
+}
+
+/* False if nothing of the program has run, so that it may be built and started the ordinary way. clack-host says so itself, with a byte
+ * through a pipe right before the program starts: its exit status cannot, because a program may end with any. */
+static bool spawn_clack_host(Arena *a, const char *host_path, const char *prog_name,
+                             const char *obj_path, const BuildRequest *r, int *out_rc) {
+    int ready[2];
+    if (pipe(ready) != 0) return false;
+    for (int i = 0; i < 2; ++i) if (ready[i] >= 0 && ready[i] <= STDERR_FILENO) {  /* clack was started without one of these */
+        int up = fcntl(ready[i], F_DUPFD, STDERR_FILENO + 1);
+        close(ready[i]);
+        ready[i] = up;
+    }
+    if (ready[0] < 0 || ready[1] < 0 || fcntl(ready[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(ready[0], F_SETFL, O_NONBLOCK) != 0) {
+        for (int i = 0; i < 2; ++i) if (ready[i] >= 0) close(ready[i]);
+        return false;
+    }
+    char ready_fd[16];
+    snprintf(ready_fd, sizeof(ready_fd), "%d", ready[1]);
+    const char **argv = arena_alloc(a, (size_t)(r->run_argc + 11) * sizeof(*argv));
+    int n = 0;
+    argv[n++] = host_path;
+    argv[n++] = "--abi"; argv[n++] = CLACK_HOST_ABI_SHA;
+    argv[n++] = "--ready-fd"; argv[n++] = ready_fd;
+    if (prog_name && *prog_name) { argv[n++] = "--argv0"; argv[n++] = prog_name; }
+    argv[n++] = obj_path;
+    if (r->run_argc > 0) {
+        argv[n++] = "--";
+        for (int i = 0; i < r->run_argc; ++i) argv[n++] = r->run_argv[i];
+    }
+    argv[n] = NULL;
+    int rc = clack_spawn(argv, NULL, false, r->verbose);
+    close(ready[1]);
+    char said = 0;
+    ssize_t got;
+    do got = read(ready[0], &said, 1); while (got < 0 && errno == EINTR);
+    close(ready[0]);
+    if (got != 1 || said != '1') {
+        if (r->verbose) fprintf(stderr, "clack: clack-host requested fallback; using native link\n");
+        return false;
+    }
+    *out_rc = rc;
+    return true;
+}
+
+/* Fast in-memory execution path via companion `clack-host`.
+ * Returns true if execution completed (or failed with user diagnostics; *out_rc set).
+ * Returns false to fall back transparently to standard native build+exec. */
+static bool try_run_with_host(const BuildRequest *req, const char *target,
+                              const char *host_path, int *out_rc) {
+    Build b = {0};
+    b.req = req;
+    b.target = target;
+    arena_init(&b.arena);
+    sourceset_init(&b.ss);
+    diag_init(&b.diags);
+    sb_init(&b.c);
+    sb_init(&b.h);
+
+    bool handled = false;
+    bool cas_locked = false;
+    char cas_root[PATH_CAP];
+    clack_cas_root(cas_root, sizeof(cas_root));
+    if (!*cas_root) goto done;
+
+    cas_locked = clack_cas_use(!req->no_cache || req->eval_source != NULL);
+    if (req->eval_source && !clack_file_exists(req->input_path) &&
+        (!make_parent(&b.arena, req->input_path) ||
+         !clack_write_file_atomic(req->input_path, req->eval_source, strlen(req->eval_source)))) {
+        goto done;
+    }
+    if (!load_project(&b.arena, &b.project, req, b.target) ||
+        !load_packages(&b.arena, &b.project, req, b.target, &b.ss)) {
+        goto done;
+    }
+    if (!eq(b.project.crate, "bin") || b.project.sources.n || b.project.flags.n ||
+        b.project.libs.n || b.project.frameworks.n || b.project.packages.n || !lean(&b)) {
+        goto done;
+    }
+
+    b.cc = find_cc(b.target, b.version);
+    if (!b.cc || !clack_compiler_id(b.compiler_sha)) goto done;
+    find_quick(&b);
+    ask(&b, true);
+
+    char cached_obj[PATH_CAP] = "";
+    bool answer_hit = !req->no_cache && host_answered(&b, cached_obj, sizeof(cached_obj));
+    const char *prog_name = req->eval_source ? "<eval>" : b.project.entry;
+    if (answer_hit) {
+        if (cas_locked) { clack_cas_leave(!req->no_cache); cas_locked = false; }
+        if (!spawn_clack_host(&b.arena, host_path, prog_name, cached_obj, req, out_rc)) {
+            if (clack_cas_use(true)) { remove(host_answer_path(&b)); clack_cas_leave(false); }
+            goto done;
+        }
+        handled = true;
+        goto done;
+    }
+
+    if (!analyze(&b)) {
+        if (req->json_diag) diag_print_json(&b.diags, &b.ss, stdout);
+        else if (b.diags.count) diag_print_human(&b.diags, &b.ss, stderr);
+        *out_rc = 1;
+        handled = true;
+        goto done;
+    }
+    if (!generate(&b)) {
+        if (req->json_diag) diag_print_json(&b.diags, &b.ss, stdout);
+        else if (b.diags.count) diag_print_human(&b.diags, &b.ss, stderr);
+        *out_rc = 1;
+        handled = true;
+        goto done;
+    }
+
+    /* Require single translation unit and only core/std/thread/net runtime modules. */
+    if (program_parts(&b) != 1) goto done;
+    unsigned mods = clack_runtime_mods_used(b.c.data ? b.c.data : "");
+    unsigned allowed_mods = CLACK_RT_MOD_STD | CLACK_RT_MOD_THREAD | CLACK_RT_MOD_NET;
+    if ((mods & ~allowed_mods) != 0) goto done;
+
+    /* Compute object cache key for generated C. */
+    char obj_key[65] = "";
+    if (!req->no_cache) {
+        StrBuf k = {0};
+        sb_push_str(&k, "clack-host-obj-v1:");
+        key_part(&k, b.compiler_sha);
+        key_part(&k, b.target);
+        key_part(&k, b.cc);
+        key_part(&k, b.version);
+        clack_cc_env_key(&k);
+        char csha[65];
+        clack_sha256_hex_buf((const uint8_t *)b.c.data, b.c.len, csha);
+        key_part(&k, csha);
+        clack_sha256_hex_buf((const uint8_t *)k.data, k.len, obj_key);
+        sb_free(&k);
+        if (clack_cas_lookup_obj(obj_key, cached_obj, sizeof(cached_obj))) {
+            if (cas_locked) { clack_cas_leave(!req->no_cache); cas_locked = false; }
+            if (b.diags.count) {
+                if (req->json_diag) diag_print_json(&b.diags, &b.ss, stderr);
+                else diag_print_human(&b.diags, &b.ss, stderr);
+            }
+            if (!spawn_clack_host(&b.arena, host_path, prog_name, cached_obj, req, out_rc)) goto done;
+            if (!req->no_cache && *b.question && clack_cas_use(true)) {
+                host_remember(&b, obj_key);
+                clack_cas_leave(true);
+            }
+            handled = true;
+            goto done;
+        }
+    }
+
+    /* Compile program.c -> program.o via clang -O0 -c (no linking!). */
+    const char *runs_dir = join(&b.arena, cas_root, "runs");
+    if (!clack_mkdir_p(runs_dir) || !clack_private_dir(runs_dir, b.scratch, sizeof(b.scratch))) {
+        b.scratch[0] = 0;
+        goto done;
+    }
+    size_t hlen = 0;
+    const uint8_t *header = clack_embedded("clack_rt.h", &hlen);
+    const char *cpath = temp_path(&b, "program.c");
+    const char *opath = temp_path(&b, "program.o");
+    if (!header ||
+        !clack_write_file_atomic(temp_path(&b, "clack_rt.h"), (const char *)header, hlen) ||
+        !clack_write_file_atomic(cpath, b.c.data, b.c.len)) {
+        goto done;
+    }
+
+    char direct[PATH_CAP] = "", sdk[PATH_CAP] = "", ver_tmp[VERSION_CAP] = "";
+    const char *cc_env = getenv("CC");
+    bool known = !(cc_env && *cc_env) &&
+                 clack_cc_identity(b.cc, ver_tmp, sizeof(ver_tmp), direct, sdk) && *direct;
+    const char *cc_argv[32];
+    int n = clack_cc_args(cc_argv, known ? direct : b.cc, b.version, b.target, 0, false);
+    if (n < 0) goto done;
+    /* Strip -g for ephemeral host objects: faster clang compile and smaller .o. */
+    int m = 0;
+    for (int i = 0; i < n; ++i) if (!eq(cc_argv[i], "-g")) cc_argv[m++] = cc_argv[i];
+    n = m;
+    if (known && *sdk) { cc_argv[n++] = "-isysroot"; cc_argv[n++] = sdk; }
+    cc_argv[n++] = "-DCLACK_LEAN";
+    n = unnamed(&b, cc_argv, n);
+    cc_argv[n++] = "-c";
+    cc_argv[n++] = cpath;
+    cc_argv[n++] = "-o";
+    cc_argv[n++] = opath;
+    cc_argv[n] = NULL;
+
+    if (tool(&b, cc_argv, n, true) != 0) goto done;
+
+    /* Release CAS lock BEFORE executing user code (prevents deadlock on nested clack). */
+    if (cas_locked) { clack_cas_leave(false); cas_locked = false; }
+
+    if (b.diags.count) {
+        if (req->json_diag) diag_print_json(&b.diags, &b.ss, stderr);
+        else diag_print_human(&b.diags, &b.ss, stderr);
+    }
+
+    if (!spawn_clack_host(&b.arena, host_path, prog_name, opath, req, out_rc)) goto done;
+
+    if (!req->no_cache && *obj_key && clack_cas_use(true)) {
+        if (clack_cas_store_obj(obj_key, opath)) host_remember(&b, obj_key);
+        clack_cas_leave(true);
+    }
+    handled = true;
+
+done:
+    cleanup_build(&b);
+    if (cas_locked) clack_cas_leave(!req->no_cache && handled);
+    return handled;
+}
+#endif
+
 static int run_impl(const BuildRequest *req, bool test, bool bench) {
     BuildRequest r = *req;
     r.test_mode = test;
@@ -2089,6 +2424,16 @@ static int run_impl(const BuildRequest *req, bool test, bool bench) {
     if (bench && clack_is_wasm(target)) return complain("`clack bench` measures programs for this machine, not for", target);
     if (target && !clack_is_wasm(target) && !starts_here(target)) return complain("this system cannot start its programs; name what can in CLACK_RUNNER (`wine`, say), or use `clack build`. The target is", target);
     if (bench) r.release = true;
+#if defined(__APPLE__) && defined(__aarch64__)
+    {
+        char host_path[PATH_CAP];
+        int host_rc = 0;
+        if (host_eligible_req(&r, target, test, bench, host_path, sizeof(host_path)) &&
+            try_run_with_host(&r, target, host_path, &host_rc)) {
+            return host_rc;
+        }
+    }
+#endif
     TestRun tests = {0};
     if (test && !clack_is_wasm(target)) { r.tests = &tests; tests.program_wanted = req->output_path != NULL; }
     if (bench && r.against) r.bench_mode = false;  /* the program itself */

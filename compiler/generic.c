@@ -57,7 +57,7 @@ typedef struct Ask { Kept *of; const char *trait; Span at; T *type; } Ask;  /* `
 typedef struct Dyn { T *type; Item *item[4], *call; T **of; int count; struct Dyn *next; } Dyn;
 typedef struct DynFn { Dyn *of; int way; Item *fn, *like; T *trait; bool built; int seen; struct DynFn *next; } DynFn;
 typedef struct {
-    Arena *a; DiagList *d; SemaProgram *p; const GenericHost *h;
+    Arena *a; DiagList *d; SemaProgram *p; const GenericHost *h; const SourceSet *files;
     Table types, traits, made, owners;
     bool contract;                            /* `requires` or `ensures` is looked at */
     Impl **impls; int impl_count;
@@ -4546,12 +4546,17 @@ static void finish(G *g, Expr *e) {
     e->known = known; e->site = NULL;
 }
 
+static bool in_eval(G *g, Span at) { for (int i = 0; i < g->files->count; ++i) if (g->files->files[i].id == at.file_id) return eq(g->files->files[i].shown, "<eval>"); return false; }
 /* What Rust falls back on where nothing in the function says more: a text seen `as_ref()` is a `str`, which is all that a `Cow<str>` can be seen as. */
 static void fall_back(G *g) {
     for (bool some = true; some;) {
         some = false;
         for (Wait *w = g->waits; w && !some; w = w->next) if (w->what == WAIT_BOUND && eq(last(w->trait->name), "AsRef") && w->trait->arg_count && text(plain(w->of))) {
             T *to = resolve(w->trait->args[0]); if (is_open(to)) some = unify(g, to, named(g, "str", 0, NULL, NULL));
+        }
+        /* In a snippet of `clack -e`, JSON of which nothing says what it is becomes a `Value`. A file has to say so. */
+        for (Wait *w = g->waits; w && !some; w = w->next) if (w->what == WAIT_BOUND && is_open(resolve(w->of)) && (eq(last(w->trait->name), "Deserialize") || eq(last(w->trait->name), "DeserializeOwned")) && in_eval(g, w->at)) {
+            T *v = serde_type(g, "Value"); if (!is_open(v)) some = unify(g, w->of, v);
         }
         if (some) solve(g);
     }
@@ -5102,7 +5107,7 @@ static void hashed_by_hand(G *g) {
     }
 }
 void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHost *h, DiagList *d) {
-    G all = {.a = arena, .d = d, .p = p, .h = h, .library_file = -2}, *g = &all;
+    G all = {.a = arena, .d = d, .p = p, .h = h, .files = ss, .library_file = -2}, *g = &all;
     shown_names = NULL;
     for (int i = 0; i < ss->count; ++i) if (ss->files[i].in_memory && eq(ss->files[i].path, "clack/traits.cl")) g->library_file = p->traits_file = ss->files[i].id;
     kept_types(g);
