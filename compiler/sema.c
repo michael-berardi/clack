@@ -1372,7 +1372,7 @@ static bool std_path(Expr *e) {
 /* Modules of the standard library, which may be written without the std:: prefix. */
 bool clack_std_module(const char *n) {
     static const char *const mods[]={"fs","path","env","process","io","http","net","thread","sync","term","ipc","json","crypto",
-        "sha256","encoding","hex","base64","time","math","ml","float","regex","unicode","task",NULL};
+        "sha256","encoding","hex","base64","time","math","ml","gpu","float","regex","unicode","task",NULL};
     for (int i=0;mods[i];i++) if (eq(n,mods[i])) return true;
     return false;
 }
@@ -2217,7 +2217,7 @@ static char *call(Sema *s,Expr *e) {
     if (method && unknown(whole) && !e->arg_count && eq(name,"into_iter") && recv && *recv=='&') return recv;
     if (eq(name,"format") || (eq(name,"to_string") && (method || !target || target->path_len<2 || !eq(target->path_segs[0],"serde_json")))) return "String";
     if (method && (eq(whole,"str") || eq(whole,"String")) && (eq(name,"to_lowercase") || eq(name,"to_uppercase") || eq(name,"to_ascii_lowercase") || eq(name,"to_ascii_uppercase") ||
-        eq(name,"replace") || eq(name,"replacen") || eq(name,"repeat") || eq(name,"to_owned"))) return "String";  /* a text of its own, whatever it was made of */
+        eq(name,"replace") || eq(name,"replacen") || eq(name,"replace_once") || eq(name,"repeat") || eq(name,"to_owned"))) return "String";  /* a text of its own, whatever it was made of */
     if (eq(name,"vec")) return "Vec";
     if (!method && eq(name,"for_good__")) return e->known?wrap(s,"&mut ",type(s,e->known->inner),""):"&mut _";
     if (!method && eq(name,"to_change__")) return e->known?wrap(s,"&mut ",type(s,e->known->inner),""):"&mut _";
@@ -2247,8 +2247,15 @@ static char *call(Sema *s,Expr *e) {
     }
     if (FIND(struct,name)) return name;
     { Item *with; EACH_WITH_CASE(i,with,name) return with->name; }
-    if (!method && !macro && !builtin_call(s,target,name))
-        error(s,"CL3009",e->span,"undefined function",name);
+    if (!method && !macro && !builtin_call(s,target,name)) {
+        const char *hint = name;
+        if (!target || target->path_len < 2) {
+            if (eq(name,"replace_once")) hint = "did you mean `std::fs::replace_once(path, old, new)` for files, or `text.replace_once(old, new)` for strings?";
+            else if (eq(name,"read_to_string") || eq(name,"read_bytes") || eq(name,"read_range") || eq(name,"write_atomic") || eq(name,"read_dir") || eq(name,"read_dir_names")) hint = wrap(s,"did you mean `std::fs::",name,"(...)`?");
+            else if (eq(name,"println") || eq(name,"eprintln") || eq(name,"print") || eq(name,"eprint") || eq(name,"format") || eq(name,"panic") || eq(name,"vec")) hint = wrap(s,"this is a macro; call it with `!`: `",name,"!(...)`");
+        }
+        error(s,"CL3009",e->span,"undefined function",hint);
+    }
     return "_";
 }
 /* A field that is left out would be empty or zero without a word. */

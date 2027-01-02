@@ -129,6 +129,7 @@ impl String {
     pub fn replace_range__(&mut self, from: usize, end: usize, over: usize, with: &str) { let to = if over > 1 { self.len() } else { end + over }; let s = format!("{}{}{}", &self[..from], with, &self[to..]); *self = s; }
     pub fn repeat(&self, n: usize) -> String { let mut s = String::new(); for _ in 0..n { s.push_str(self); } s }
     pub fn replacen<P: Pat__>(&self, p: P, with: &str, most: usize) -> String { let cap = if most > self.len() + 1 { self.len() + 1 } else { most }; let parts = self.splitn(cap + 1, p); parts.join(with) }
+    pub fn replace_once<P: Pat__>(&self, p: P, with: &str) -> String { self.replacen(p, with, 1) }
     pub fn truncate(&mut self, n: usize) { if n < self.len() { let s = self[..n].to_string(); *self = s; } }
     pub fn pop(&mut self) -> Option<char> { if self.len() == 0 { return None; } let mut n = 0; let c = clack_std_pure_char_before(self, self.len(), &mut n); let to = self.len() - n; self.truncate(to); Some(c) }
     pub fn remove(&mut self, at: usize) -> char { let mut n = 0; let c = clack_std_pure_char_at(self, at, &mut n); let s = format!("{}{}", &self[..at], &self[at + n..]); *self = s; c }

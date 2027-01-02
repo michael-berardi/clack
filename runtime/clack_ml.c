@@ -33,6 +33,17 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__APPLE__) && !defined(__wasm__) && !defined(CLACK_WASI)
+#include <dlfcn.h>
+#include <limits.h>
+typedef void (*ClackSgemmFn)(int, int, int, int, int, int, float, const float *, int, const float *, int, float, float *, int);
+static pthread_once_t g_accel_once = PTHREAD_ONCE_INIT;
+static ClackSgemmFn g_accel_sgemm = NULL;
+static void accel_init_once(void) {
+    void *h = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate", RTLD_LAZY);
+    if (h) g_accel_sgemm = (ClackSgemmFn)dlsym(h, "cblas_sgemm");
+}
+#endif
 #else
 #include "clack_win.h"
 #endif
@@ -451,6 +462,16 @@ ClackVec clack_ml_matmul_f32(ClackVec a, ClackVec b, int64_t m, int64_t k, int64
     memset(C, 0, M * N * sizeof(float));
     const float *A = (const float *)a.data;
     const float *B = (const float *)b.data;
+#if defined(__APPLE__) && !defined(__wasm__) && !defined(CLACK_WASI)
+    if (M <= (size_t)INT_MAX && K <= (size_t)INT_MAX && N <= (size_t)INT_MAX && (double)M * (double)K * (double)N >= 4096.0) {
+        pthread_once(&g_accel_once, accel_init_once);
+        if (g_accel_sgemm) {
+            /* CblasRowMajor=101, CblasNoTrans=111 */
+            g_accel_sgemm(101, 111, 111, (int)M, (int)N, (int)K, 1.0f, A, (int)K, B, (int)N, 0.0f, C, (int)N);
+            return out;
+        }
+    }
+#endif
     /* Cache-friendly i-p-j order with inner SIMD FMA across j. */
     for (size_t i = 0; i < M; ++i) {
         float *ci = C + i * N;

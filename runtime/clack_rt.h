@@ -874,6 +874,7 @@ bool clack_io_stderr_is_tty(void);
 
 bool clack_fs_read_to_string(ClackString path, ClackString *out, ClackString *err_out);
 bool clack_fs_read_bytes(ClackString path, ClackVec *out, ClackString *err_out);
+bool clack_fs_read_range(ClackString path, int64_t offset, int64_t max_bytes, ClackVec *out, ClackString *err_out);
 bool clack_fs_write_str(ClackString path, ClackString content, ClackString *err_out);
 bool clack_fs_write_atomic(ClackString path, ClackString content, ClackString *err_out);
 bool clack_fs_replace_once(ClackString path, ClackString old_text, ClackString new_text, ClackString *err_out);
@@ -968,6 +969,7 @@ void clack_draw_say(const char *name, ClackString shown);
 #endif
 ClackCmdOutput clack_proc_run(ClackString program, ClackVec args, ClackString cwd);
 ClackCmdOutput clack_proc_run_timeout(ClackString program, ClackVec args, ClackString cwd, int64_t timeout_ms);
+ClackCmdOutput clack_proc_run_timeout_stdin(ClackString program, ClackVec args, ClackString cwd, int64_t timeout_ms, ClackString stdin_data);
 ClackString clack_proc_run_batch(ClackString cmds_json, int64_t max_parallel);
 int64_t clack_proc_shell(ClackString cmd);
 
@@ -1207,6 +1209,29 @@ bool clack_ipc_shm_write(int64_t handle, int64_t offset, ClackVec data);
 ClackVec clack_ipc_shm_read(int64_t handle, int64_t offset, int64_t len);
 void clack_ipc_shm_close(int64_t handle);
 bool clack_ipc_shm_unlink(ClackString name);
+
+/* ---- Demand-linked Metal GPU acceleration with CPU fallback ---- */
+bool clack_gpu_available(void);
+ClackString clack_gpu_device_name(void);
+ClackString clack_gpu_why_not(void);
+ClackString clack_gpu_last_device(void);
+ClackString clack_gpu_last_error(void);
+ClackVec clack_gpu_matmul_f32(ClackVec a, ClackVec b, int64_t m, int64_t k, int64_t n);
+bool clack_gpu_matmul_f32_on(ClackVec a, ClackVec b, int64_t m, int64_t k, int64_t n, ClackString mode, ClackVec *out, ClackString *err_out);
+int64_t clack_gpu_buf_new(int64_t byte_len);
+int64_t clack_gpu_buf_from_f32(ClackVec data);
+int64_t clack_gpu_buf_from_bytes(ClackVec data);
+int64_t clack_gpu_buf_len(int64_t handle);
+ClackVec clack_gpu_buf_read_f32(int64_t handle, int64_t count);
+bool clack_gpu_buf_write_f32(int64_t handle, ClackVec data);
+ClackVec clack_gpu_buf_read_bytes(int64_t handle, int64_t count);
+bool clack_gpu_buf_write_bytes(int64_t handle, ClackVec data);
+void clack_gpu_buf_free(int64_t handle);
+bool clack_gpu_matmul_buf_f32(int64_t a_buf, int64_t b_buf, int64_t c_buf, int64_t m, int64_t k, int64_t n);
+int64_t clack_gpu_kernel_compile(ClackString source, ClackString fn_name);
+bool clack_gpu_kernel_dispatch(int64_t kernel, ClackVec buffers, ClackVec params, int64_t threads);
+bool clack_gpu_kernel_dispatch_2d(int64_t kernel, ClackVec buffers, ClackVec params, int64_t width, int64_t height);
+void clack_gpu_kernel_free(int64_t kernel);
 
 #ifdef __cplusplus
 }

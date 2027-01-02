@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.11.0 (2027-01-02)
+
+### Added
+- **Demand-linked Metal GPU acceleration (`std::gpu`, `--gpu`, `[build] gpu = true`):** pure-C11 Metal/MPS runtime (`runtime/clack_gpu.c`) loaded lazily via `dlopen` on macOS Apple Silicon (zero non-system Mach-O link dependencies, zero symbols in non-GPU binaries, clean automatic CPU fallback on Linux/Windows/WASM or when `CLACK_GPU=0`). Includes `std::gpu::available`, `device_name`, `why_not`, `last_device`, `last_error`, `matmul_f32` (cost-model auto dispatch with MPS GPU for large GEMMs — up to 5.2× copy-included / 7.7× resident over Accelerate on M5 Max — and Accelerate/CPU fallback for small sizes), `matmul_f32_on`, resident unified-memory buffers (`buf_new`, `buf_from_f32`, `buf_from_bytes`, `buf_len`, `buf_read_f32`, `buf_write_f32`, `buf_read_bytes`, `buf_write_bytes`, `buf_free`, `matmul_buf_f32`), and custom Metal compute kernels (`kernel_compile`, `kernel_dispatch`, `kernel_dispatch_2d`, `kernel_free`).
+- **Accelerate BLAS fast path in `std::ml::matmul_f32` (`runtime/clack_ml.c`):** lazily loads macOS Accelerate `cblas_sgemm` via `dlopen` for large matrix multiplies while preserving zero extra link dependencies and exact fallback on non-macOS targets.
+- **Native Clack-first runtime primitives:** added `String::replace_once(old, new)` (`runtime/clack_methods.cl`), `std::fs::read_range(path, offset, max_bytes)` (`runtime/clack_rt.c`), and `std::process::run_timeout_stdin(program, args, cwd, timeout_ms, stdin)` (`runtime/clack_rt.c`, `runtime/clack_win_rt.h`).
+
+### Improved
+- **Actionable diagnostics (`compiler/sema.c`, `compiler/diag.c`):** bare calls to `replace_once`, `read_to_string`/`read_bytes`/`read_range`/`write_atomic`/`read_dir`/`read_dir_names`, and macros (`println`, `eprintln`, `print`, `eprint`, `format`, `panic`, `vec`) without `!` now emit concrete hints.
+- **Higher loopback TCP accept backlog (`runtime/clack_net.c`):** raised `listen()` backlog from 64 to 128 for high-concurrency local servers.
+
 ## v0.10.13 (2027-01-01)
 
 ### Fixed

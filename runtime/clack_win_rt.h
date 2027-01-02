@@ -268,18 +268,46 @@ static bool run_out(HANDLE job, HANDLE process, int64_t until, int64_t *code) {
     *code = (int32_t)is;
     return in_time;
 }
-static void run_child(ClackString program, ClackVec args, ClackString cwd, int64_t timeout_ms, ClackCmdOutput *r) {
-    int fd[2] = {-1, -1}; HANDLE job, process; bool stoppable = clack_stoppable(), expired = false, captured = true;
+typedef struct { int fd; size_t len; volatile LONG cancel; volatile LONG refs; char data[1]; } WinStdinCtx;
+static DWORD WINAPI win_stdin_writer(LPVOID arg) {
+    WinStdinCtx *c = (WinStdinCtx *)arg;
+    size_t off = 0;
+    while (off < c->len && !InterlockedCompareExchange(&c->cancel, 0, 0)) {
+        size_t chunk = c->len - off;
+        if (chunk > 4096) chunk = 4096;
+        ssize_t w = win_write(c->fd, c->data + off, chunk);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    win_close(c->fd);
+    if (InterlockedDecrement(&c->refs) == 0) clack_free(c);
+    return 0;
+}
+static void run_child(ClackString program, ClackVec args, ClackString cwd, int64_t timeout_ms, const ClackString *stdin_data, ClackCmdOutput *r) {
+    int in_fd = -1, fd[2] = {-1, -1}; HANDLE job, process, stdin_thr = NULL; bool stoppable = clack_stoppable(), expired = false, captured = true;
+    WinStdinCtx *sctx = NULL;
     int64_t until = timeout_ms > 0 ? clack_time_monotonic_ns() + (timeout_ms > INT64_MAX / 2000000 ? INT64_MAX / 2 : timeout_ms * 1000000) : 0;
-    int64_t bad = run_with(program, args, cwd, (int *[]){NULL, &fd[0], &fd[1]}, &job, &process);
+    int64_t bad = run_with(program, args, cwd, (int *[]){stdin_data ? &in_fd : NULL, &fd[0], &fd[1]}, &job, &process);
     if (bad) {
         ClackString why = bad == CLACK_WIN_NO_PROGRAM ? clack_str_from_cstr("program not found") : bad == CLACK_WIN_BAT_ARGUMENT ? clack_str_from_cstr("batch file arguments are invalid") :
             bad == CLACK_WIN_BAT_NAME ? clack_str_from_cstr("Windows file names may not contain `\"` or end with `\\`") : win_why((DWORD)-bad);
         clack_str_push_str(&r->stderr_str, why); clack_str_drop(&why);
         return;
     }
+    if (stdin_data && in_fd >= 0) {
+        if (stdin_data->len > 0) {
+            sctx = (WinStdinCtx *)clack_calloc(1, sizeof(WinStdinCtx) + stdin_data->len);
+            sctx->fd = in_fd; sctx->len = stdin_data->len; sctx->cancel = 0; sctx->refs = 2;
+            memcpy(sctx->data, stdin_data->data, stdin_data->len);
+            stdin_thr = CreateThread(NULL, 0, win_stdin_writer, sctx, 0, NULL);
+            if (!stdin_thr) { win_close(in_fd); clack_free(sctx); sctx = NULL; captured = false; }
+        } else {
+            win_close(in_fd);
+        }
+        in_fd = -1;
+    }
     struct win_pollfd p[3] = {{fd[0], POLLIN, 0}, {fd[1], POLLIN, 0}, {stoppable ? clack_stop_ops->wake_fd() : -1, POLLIN, 0}};
-    while ((p[0].fd >= 0 || p[1].fd >= 0) && !expired) {
+    while ((p[0].fd >= 0 || p[1].fd >= 0) && !expired && captured) {
         int64_t left = -1, stop = stoppable ? clack_stop_ops->left_ms() : -1;
         if (until && (left = (until - clack_time_monotonic_ns()) / 1000000) <= 0) { expired = true; break; }
         if (stoppable && clack_stop_ops->giving_up()) { expired = true; break; }
@@ -297,6 +325,17 @@ static void run_child(ClackString program, ClackVec args, ClackString cwd, int64
     if (expired || !captured) end_all(job, process);
     win_close(fd[0]); win_close(fd[1]);
     expired |= !run_out(job, process, expired ? 0 : until, &r->exit_code);
+    if (stdin_thr) {
+        typedef BOOL (WINAPI *CancelSyncFn)(HANDLE);
+        CancelSyncFn cancel_io = (CancelSyncFn)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "CancelSynchronousIo");
+        if (sctx) InterlockedExchange(&sctx->cancel, 1);
+        for (int tries = 0; tries < 20 && WaitForSingleObject(stdin_thr, 10) == WAIT_TIMEOUT; ++tries) {
+            if (cancel_io) cancel_io(stdin_thr);
+            else break;
+        }
+        CloseHandle(stdin_thr);
+        if (sctx && InterlockedDecrement(&sctx->refs) == 0) clack_free(sctx);
+    }
     if (expired) { r->exit_code = -1; clack_str_push_cstr(&r->stderr_str, "\nprocess timeout exceeded"); }
     r->ok = captured && !expired && r->exit_code == 0;
 }

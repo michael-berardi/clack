@@ -42,6 +42,7 @@ static void help(FILE *out) {
           "  --locked | --offline     Keep clack.lock as it is; use no network\n"
           "  --no-cache               Bypass shared cache reads and writes\n"
           "  --strip                  Strip local/debug symbols from output binary\n"
+          "  --gpu                    Enable Metal GPU acceleration for std::ml::matmul_f32\n"
           "  --json                   Machine-readable diagnostics or status\n"
           "  --contracts              test: try every function that has requires or ensures\n"
           "  --save | --compare NAME  bench: keep this program; measure in turns with a kept one\n"
@@ -142,6 +143,7 @@ int main(int argc, char **argv) {
         else if (eq(a, "--verify-strict")) return usage_error("unknown option (use --strict)", a);
         else if (eq(a, "--no-cache")) req.no_cache = true;
         else if (eq(a, "--strip")) req.strip_binary = true;
+        else if (eq(a, "--gpu")) req.gpu = true;
         else if (eq(a, "--contracts")) req.contracts = true;
         else if (eq(a, "--fail-on-regression")) req.fail_on_regression = true;
         else if (eq(a, "--verbose") || eq(a, "-v")) req.verbose = true;

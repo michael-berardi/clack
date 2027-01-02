@@ -107,7 +107,7 @@ static int tcp_socket(ClackString host, int64_t port, bool server, int64_t timeo
             enum { AGAIN = SO_REUSEADDR };
 #endif
             if (!setsockopt(fd, SOL_SOCKET, AGAIN, &on, sizeof on) &&
-                !bind(fd, a->ai_addr, a->ai_addrlen) && !listen(fd, 64)) break;
+                !bind(fd, a->ai_addr, a->ai_addrlen) && !listen(fd, 128)) break;
         } else if (connect_timed(fd, a, start, timeout_ms)) break;
         close(fd);
         fd = -1;

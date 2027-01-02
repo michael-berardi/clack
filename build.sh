@@ -9,7 +9,7 @@ CFLAGS="${CFLAGS:--O2 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-unused-f
 LDFLAGS="${LDFLAGS:--lm -pthread}"
 
 SRCS=(common diag lexer slice macro parser closures sema generic mir verify codegen_c cas testcache benchrun fix driver macho elf embed package fetch wasm jsonrpc lsp_tree lsp_names lsp_look lsp_ask lsp main)
-RUNTIME=(rt sim http net thread ml std check)
+RUNTIME=(rt sim http net thread gpu ml std check)
 
 # A cross compiler for Windows (CC=x86_64-w64-mingw32-gcc) makes clack.exe.
 AR="${AR:-ar}"; EXE=""; SYSTEM=$(uname -s)
@@ -37,17 +37,18 @@ cp "$ROOT"/runtime/clack_* "$OBJ/runtime/"
 # compiler, and compiled when a program uses it: only such a program needs them, not Clack.
 READY=("${RUNTIME[@]}")
 if [ "$SYSTEM" != Windows ] && ! echo '#include <curl/curl.h>' | "$CC" -E -x c - >/dev/null 2>&1; then
-  READY=(rt sim net thread ml std check); : > "$OBJ/runtime/clack_http.o"; : > "$OBJ/runtime/libclack_http.a"
+  READY=(rt sim net thread gpu ml std check); : > "$OBJ/runtime/clack_http.o"; : > "$OBJ/runtime/libclack_http.a"
 fi
 for r in "${READY[@]}"; do
-  "$CC" "${RTFLAGS[@]}" ${RTCORE[@]+"${RTCORE[@]}"} -pthread -c "$ROOT/runtime/clack_$r.c" -o "$OBJ/runtime/clack_$r.o" & pids+=($!)
+  rsmall=(); case "$r" in gpu|http|check) rsmall=(-Os);; esac
+  "$CC" "${RTFLAGS[@]}" ${RTCORE[@]+"${RTCORE[@]}"} ${rsmall[@]+"${rsmall[@]}"} -pthread -c "$ROOT/runtime/clack_$r.c" -o "$OBJ/runtime/clack_$r.o" & pids+=($!)
 done
 # The part of the standard library that is written in Clack, as text in the compiler.
 for t in std methods; do sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$/\\n",/' "$ROOT/runtime/clack_$t.cl" > "$OBJ/${t}_library.h"; done
 for s in "${SRCS[@]}"; do
   [ "$s" = embed ] && continue
   # What waits for the network, a disk or another program gains nothing from being fast, so it is kept small.
-  small=(); case "$s" in diag|package|fetch|benchrun|fix|wasm|jsonrpc|lsp|lsp_ask|lsp_look|lsp_names|lsp_tree) small=(-Os);; esac
+  small=(); case "$s" in diag|driver|cas|testcache|main|macho|elf|verify|macro|slice|closures|common|package|fetch|benchrun|fix|wasm|jsonrpc|lsp|lsp_ask|lsp_look|lsp_names|lsp_tree) small=(-Os);; esac
   "$CC" $CFLAGS ${small[@]+"${small[@]}"} -DCLACK_ROOT_DIR="\"$ROOT\"" -I"$ROOT/compiler" -I"$ROOT/runtime" -I"$OBJ" -c "$ROOT/compiler/$s.c" -o "$OBJ/$s.o" & pids+=($!)
 done
 finish

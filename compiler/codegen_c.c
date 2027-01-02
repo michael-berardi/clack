@@ -1923,6 +1923,7 @@ static const Builtin builtins[]={
     {"io::read_line","clack_io_read_line","Option<String>",ENV_OUT},
     {"fs::read_to_string","clack_fs_read_to_string","Result<String,String>",READ_OUT},
     {"fs::read_bytes","clack_fs_read_bytes","Result<Vec<u8>,String>",READ_OUT},
+    {"fs::read_range","clack_fs_read_range","Result<Vec<u8>,String>",READ_OUT},
     FS_WRITE(write,write_str),FS_WRITE(write_str,write_str),FS_WRITE(write_atomic,write_atomic),FS_WRITE(replace_once,replace_once),FS_WRITE(append,append_str),FS_WRITE(append_str,append_str),
     FS_WRITE(create_dir_all,create_dir_all),FS_WRITE(remove_file,remove_file),FS_WRITE(remove_dir_all,remove_dir_all),
     FS_WRITE(copy,copy_file),FS_WRITE(rename,rename),
@@ -1939,6 +1940,7 @@ static const Builtin builtins[]={
     {"process::run","clack_proc_run","ClackCmdOutput",RUN}, {"process::shell","clack_proc_shell","i64",DIRECT},
     {"process::exit","exit","()",EXIT_PROC},
     {"process::run_timeout","clack_proc_run_timeout","ClackCmdOutput",RUN_TIMEOUT},
+    {"process::run_timeout_stdin","clack_proc_run_timeout_stdin","ClackCmdOutput",RUN_TIMEOUT},
     {"process::run_batch","clack_proc_run_batch","String",DIRECT},
     {"process::pipe_spawn","clack_proc_pipe_spawn","i64",RUN},
     {"process::pipe_write","clack_proc_pipe_write","bool",DIRECT},
@@ -1986,6 +1988,15 @@ static const Builtin builtins[]={
     RT(ml,matmul_f32,"Vec<f32>"),RT(ml,softmax_f32,"Vec<f32>"),RT(ml,rmsnorm_f32,"Vec<f32>"),
     RT(ml,gelu_f32,"Vec<f32>"),RT(ml,silu_f32,"Vec<f32>"),
     RT(ml,bytes_to_f32,"Vec<f32>"),RT(ml,f32_to_bytes,"Vec<u8>"),
+    RT(gpu,available,"bool"),RT(gpu,device_name,"String"),RT(gpu,why_not,"String"),
+    RT(gpu,last_device,"String"),RT(gpu,last_error,"String"),
+    RT(gpu,matmul_f32,"Vec<f32>"),
+    {"gpu::matmul_f32_on","clack_gpu_matmul_f32_on","Result<Vec<f32>,String>",READ_OUT},
+    RT(gpu,buf_new,"i64"),RT(gpu,buf_from_f32,"i64"),RT(gpu,buf_from_bytes,"i64"),RT(gpu,buf_len,"i64"),
+    RT(gpu,buf_read_f32,"Vec<f32>"),RT(gpu,buf_write_f32,"bool"),
+    RT(gpu,buf_read_bytes,"Vec<u8>"),RT(gpu,buf_write_bytes,"bool"),RT(gpu,buf_free,"()"),
+    RT(gpu,matmul_buf_f32,"bool"),
+    RT(gpu,kernel_compile,"i64"),RT(gpu,kernel_dispatch,"bool"),RT(gpu,kernel_dispatch_2d,"bool"),RT(gpu,kernel_free,"()"),
     {"json::parse","clack_json_parse","Result<Json,String>",PARSE_OUT},
     RT(json,stringify,"String"),RT(json,stringify_pretty,"String"),RT(json,stringify_canonical,"String"),
     {"serde_json::from_str","","Result<_,_>",SERDE},{"serde_json::from_slice","","Result<_,_>",SERDE},{"serde_json::from_value","","Result<_,_>",SERDE},
@@ -2056,13 +2067,13 @@ static const struct { Text of,take; } library_takes[]={
         "tanh:0 exp:0 exp2:0 ln:0 log2:0 log10:0 is_nan:0 is_finite:0 is_infinite:0 min:1 max:1 powi:1 powf:1 atan2:1 hypot:1 copysign:1 "
         "clamp:2 mul_add:2"},
     {"io::","read_stdin:0 print:1 println:1 eprintln:1 eprint:1 flush:0 is_tty:0 read_line:0 stdout_is_tty:0 stderr_is_tty:0"},
-    {"fs::","read_to_string:1 read_bytes:1 write:2 write_str:2 write_atomic:2 replace_once:3 append:2 append_str:2 create_dir_all:1 remove_file:1 "
+    {"fs::","read_to_string:1 read_bytes:1 read_range:3 write:2 write_str:2 write_atomic:2 replace_once:3 append:2 append_str:2 create_dir_all:1 remove_file:1 "
         "remove_dir_all:1 copy:2 rename:2 exists:1 is_file:1 is_dir:1 is_symlink:1 file_size:1 canonicalize:1 mmap_open:1 mmap_len:1 "
         "mmap_read_bytes:3 mmap_read_f32:3 mmap_read_f16_as_f32:3 mmap_read_bf16_as_f32:3 mmap_advise:2 mmap_lock:1 mmap_close:1 "
         "read_dir:1 read_dir_names:1"},
     {"path::","join:2 parent:1 file_name:1 extension:1 stem:1"},
     {"env::","args:0 set_var:2 current_dir:0 home_dir:0 temp_dir:0 os:0 arch:0 var:1"},
-    {"process::","run:1-3 shell:1 exit:1 run_timeout:4 run_batch:2 pipe_spawn:1-3 pipe_write:2 pipe_read_line:2 pipe_close_stdin:1 pipe_wait:1 "
+    {"process::","run:1-3 shell:1 exit:1 run_timeout:4 run_timeout_stdin:5 run_batch:2 pipe_spawn:1-3 pipe_write:2 pipe_read_line:2 pipe_close_stdin:1 pipe_wait:1 "
         "pipe_kill:1"},
     {"term::","raw_enter:0 raw_exit:0 cols:0 rows:0 read_key:1"},
     {"http::","send:5 request:5 get:1 post_json:3 sse_open:5 sse_status:1 sse_headers:1 sse_error:1 sse_close:1 sse_next:1"},
@@ -2078,6 +2089,10 @@ static const struct { Text of,take; } library_takes[]={
     {"ml::","f16_to_f32:1 f32_to_f16:1 bf16_to_f32:1 f32_to_bf16:1 fp8_e4m3_to_f32:1 f32_to_fp8_e4m3:1 fp8_e5m2_to_f32:1 f32_to_fp8_e5m2:1 "
         "dot_f32:2 dot_f64:2 dot_i8:2 dot_q8_f32:3 dequant_i8_f32:3 dequant_q4_f32:2 matmul_f32:5 softmax_f32:1 rmsnorm_f32:3 "
         "gelu_f32:1 silu_f32:1 bytes_to_f32:1 f32_to_bytes:1"},
+    {"gpu::","available:0 device_name:0 why_not:0 last_device:0 last_error:0 matmul_f32:5 matmul_f32_on:6 "
+        "buf_new:1 buf_from_f32:1 buf_from_bytes:1 buf_len:1 buf_read_f32:2 buf_write_f32:2 "
+        "buf_read_bytes:2 buf_write_bytes:2 buf_free:1 matmul_buf_f32:6 "
+        "kernel_compile:2 kernel_dispatch:4 kernel_dispatch_2d:5 kernel_free:1"},
     {"serde_json::","from_str:1 from_slice:1 from_value:1 to_string:1 to_string_pretty:1 to_vec:1 to_vec_pretty:1 to_value:1 pointer:2 pointer_mut:2 "
         ""},
     {"json::","parse:1 stringify:1 stringify_pretty:1 stringify_canonical:1"},
@@ -2131,10 +2146,13 @@ static Text join_arg(CG *g,Text args,Text next) { return *args?fmt(g,"%s, %s",ar
 static Value library_call(CG *g,Expr *e,const Builtin *b,Text expected) {
     if (b->abi==TASK) return task_library(g,e,b,expected);
     Text name=b->symbol,t=b->ret,args="";
+    if (g->opt && g->opt->gpu && eq(b->name,"ml::matmul_f32")) name="clack_gpu_matmul_f32";
     Value x=unit(),y=unit(),z=unit();
     if (b->abi==SERDE) return serde_call(g,e,last(b->name),expected);
-    if ((b->abi==RUN_TIMEOUT && e->arg_count!=4) || (b->abi==SPAWN && e->arg_count!=2)) {
+    int rt_need=eq(b->name,"process::run_timeout_stdin")?5:4;
+    if ((b->abi==RUN_TIMEOUT && e->arg_count!=rt_need) || (b->abi==SPAWN && e->arg_count!=2)) {
         error(g,e->span,b->abi==SPAWN?"std::thread::spawn expects (fn, arg)":
+              rt_need==5?"std::process::run_timeout_stdin expects (program, args, cwd, timeout_ms, stdin)":
               "std::process::run_timeout expects (program, args, cwd, timeout_ms)");
         return val(b->abi==SPAWN?"i64":"ClackCmdOutput",b->abi==SPAWN?"0":"(ClackCmdOutput){0}");
     }
@@ -2244,7 +2262,7 @@ static void stop_point(CG *g);
  * and does not go round a loop whose waits no longer wait. */
 static Value library(CG *g,Expr *e,const Builtin *b,Text expected) {
     static Text const waits[]={"time::sleep_ms","sync::channel_recv","net::read","net::write","net::tcp_accept","net::tcp_connect",
-        "process::run","process::run_timeout","process::pipe_read_line","process::pipe_wait","http::send","http::request","http::get",
+        "process::run","process::run_timeout","process::run_timeout_stdin","process::pipe_read_line","process::pipe_wait","http::send","http::request","http::get",
         "http::post_json","http::sse_next",NULL};
     Value v=library_call(g,e,b,expected);
     if (e->awaited) return v;  /* the check follows as for every `.await` */

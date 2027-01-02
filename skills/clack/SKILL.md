@@ -31,9 +31,20 @@ clack migrate path/to/file.rs    # Rust/Rattle migration analyzer
 clack add args                   # use a package; also remove, update, install, tree, outdated, search, vendor, publish
 ```
 
-## `std::fs::replace_once`
+## `std::fs::replace_once`, `read_range`, `String::replace_once`, `run_timeout_stdin`
 
 - `std::fs::replace_once(path, old, new) -> Result<(), String>` atomically replaces one exact occurrence in a file (preserving permissions) and fails cleanly with line numbers if 0 or >1 matches exist.
+- `text.replace_once(old, new) -> String` replaces the first occurrence in a `String`.
+- `std::fs::read_range(path, offset, max_bytes) -> Result<Vec<u8>, String>` reads a byte slice from a file without spawning `head`/`tail`.
+- `std::process::run_timeout_stdin(program, args, cwd, timeout_ms, stdin) -> ClackCmdOutput` runs a child process with stdin piped directly (no temp files or `/bin/sh`).
+
+## `std::gpu` (Metal GPU acceleration with automatic CPU fallback)
+
+- Demand-linked (`clack_gpu.c` is only linked into binaries that call `std::gpu::*` or pass `--gpu` / `[build] gpu = true`). Zero non-system link dependencies on macOS (`dlopen` Metal/MPS).
+- `std::gpu::available() -> bool`, `device_name() -> String`, `why_not() -> String`, `last_device() -> String`, `last_error() -> String`.
+- `std::gpu::matmul_f32(a, b, m, k, n) -> Vec<f32>` (auto cost model: MPS GPU for large GEMM, Accelerate/CPU fallback for small sizes or when GPU unavailable; `CLACK_GPU=0|1|auto` overrides); `std::gpu::matmul_f32_on(a, b, m, k, n, mode) -> Result<Vec<f32>, String>` (`"auto"`/`"gpu"`/`"cpu"`).
+- Resident unified-memory buffers & custom MSL compute kernels: `buf_new`, `buf_from_f32`, `buf_from_bytes`, `buf_len`, `buf_read_f32`, `buf_write_f32`, `buf_read_bytes`, `buf_write_bytes`, `buf_free`, `matmul_buf_f32`, `kernel_compile`, `kernel_dispatch`, `kernel_dispatch_2d`, `kernel_free`. Note: custom Metal shader code runs outside Clack's compile-time memory-safety proofs.
+- Pass `--gpu` to `clack build`/`clack run` (or `gpu = true` under `[build]` in `clack.toml`) to also route `std::ml::matmul_f32` through the GPU runtime.
 
 ## `std::fs::read_dir` has two forms
 

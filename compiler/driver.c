@@ -144,6 +144,7 @@ typedef struct Project {
     int own_sources;             /* the C sources after these are of packages, with the options of theirs, and the folder they may not leave: */
     const char **inside;
     const Strings **options;
+    bool gpu;
 } Project;
 
 /* The manifest subset consists of plain strings and arrays of strings. Keep
@@ -190,7 +191,11 @@ static bool parse_manifest(Arena *a, Project *p, const char *text, const char *t
         /* Consume inactive arrays too: a foreign target's multiline list
          * must not turn into top-level keys, or enter the artifact key. */
         if (values && !here) values = &ignored;
-        if (field) {
+        if (eq(key, "gpu")) {
+            if (!strncmp(s, "true", 4)) { p->gpu = true; s += 4; }
+            else if (!strncmp(s, "false", 5)) { p->gpu = false; s += 5; }
+            else return false;
+        } else if (field) {
             *field = clack_toml_string(a, &s);
             if (!*field || !**field) return false;
         } else if (values) {
@@ -679,6 +684,7 @@ static bool generate_as_known(Build *b) {
         .units = r->check_only || b->symbols || clack_is_wasm(b->target) || clack_is_msvc(b->cc) ? NULL : &b->units,
         .opt_size = r->opt_size,
         .disable_opts = r->no_opt,
+        .gpu = r->gpu || b->project.gpu,
         .facts = r->facts_path ? &b->facts : NULL
     };
     if (r->facts_path) { clack_facts_free(&b->facts); clack_facts_init(&b->facts); }
@@ -813,14 +819,14 @@ static int link_inputs(Build *b, const char **argv, int n, bool mods, bool darwi
         argv[n++] = "-framework";
         argv[n++] = p->frameworks.v[k];
     }
-    bool sim = b->mods & CLACK_RT_MOD_SIM, http = b->mods & CLACK_RT_MOD_HTTP, net = b->mods & CLACK_RT_MOD_NET, thread = b->mods & CLACK_RT_MOD_THREAD, ml = b->mods & CLACK_RT_MOD_ML;
+    bool sim = b->mods & CLACK_RT_MOD_SIM, http = b->mods & CLACK_RT_MOD_HTTP, net = b->mods & CLACK_RT_MOD_NET, thread = b->mods & CLACK_RT_MOD_THREAD, gpu = b->mods & CLACK_RT_MOD_GPU, ml = b->mods & CLACK_RT_MOD_ML;
     if (http) argv[n++] = !windows ? "-lcurl" : msvc_abi ? "winhttp.lib" : "-lwinhttp";
     if (windows && !msvc_abi) {
         /* What the runtime calls of the system; the linker takes only what is used. */
         argv[n++] = "-lws2_32"; argv[n++] = "-lbcrypt"; argv[n++] = "-lwinpthread";
         if (no_console(b)) argv[n++] = "-Wl,--subsystem,windows";
     } else if ((http || net) && windows) argv[n++] = "ws2_32.lib";
-    if ((http || thread || ml) && !msvc_abi && !windows) argv[n++] = "-pthread";
+    if ((http || thread || gpu || ml) && !msvc_abi && !windows) argv[n++] = "-pthread";
     if (sim && !darwin && !windows) argv[n++] = "-ldl";  /* a part of the C library only since glibc 2.34 */
     if (b->req->strip_binary && !msvc_abi && !shared) {
         argv[n++] = darwin ? "-Wl,-x" : "-Wl,-s";
@@ -1402,7 +1408,7 @@ static void ask(Build *b, bool ephemeral) {
     clack_cc_env_key(&q);
     clack_runtime_key(&q, b->target);
     if (r->eval_source) key_part(&q, "<eval>");  /* the program says so when it panics */
-    sb_printf(&q, "%d%d%d%d%d%d%d%d:", r->contracts, r->release, r->opt_size, r->test_mode, r->bench_mode, r->verify_strict, r->strip_binary, b->symbols != NULL);
+    sb_printf(&q, "%d%d%d%d%d%d%d%d%d:", r->contracts, r->release, r->opt_size, r->test_mode, r->bench_mode, r->verify_strict, r->strip_binary, r->gpu || p->gpu, b->symbols != NULL);
     for (int i = 1; i < p->uses.n; ++i) {
         const Package *k = &p->uses.v[i];
         char sha[65] = "";

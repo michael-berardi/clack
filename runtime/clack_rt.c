@@ -4707,6 +4707,44 @@ bool clack_fs_read_bytes(ClackString path, ClackVec *out, ClackString *err_out) 
     return true;
 }
 
+bool clack_fs_read_range(ClackString path, int64_t offset, int64_t max_bytes, ClackVec *out, ClackString *err_out) {
+    if (offset < 0 || max_bytes < 0) { if (err_out) *err_out = clack_str_from_cstr("read_range offset and max_bytes must be non-negative"); return false; }
+    FILE *f = open_file(path, false);
+    if (!f) return fs_error(err_out, "open", path);
+    if (max_bytes == 0) { fclose(f); if (out) *out = clack_vec_new(1); return true; }
+#ifdef CLACK_OS_WINDOWS
+    if (offset > 0 && _fseeki64(f, offset, SEEK_SET) != 0) { fclose(f); return fs_error(err_out, "seek", path); }
+#elif defined(__wasm__) || defined(__wasi__)
+    if (offset > 0 && lseek(fileno(f), (off_t)offset, SEEK_SET) < 0) { fclose(f); return fs_error(err_out, "seek", path); }
+#else
+    if (offset > 0 && fseeko(f, (off_t)offset, SEEK_SET) != 0) { fclose(f); return fs_error(err_out, "seek", path); }
+#endif
+    size_t want = (size_t)max_bytes;
+    size_t init_cap = want < 65536u ? want : 65536u;
+    ClackVec buf = clack_vec_with_cap(1, init_cap);
+    size_t total = 0;
+    while (total < want) {
+        size_t chunk = want - total;
+        if (chunk > 65536u) chunk = 65536u;
+        if (buf.cap - total < chunk) {
+            size_t next = buf.cap ? buf.cap * 2 : 65536u;
+            while (next < total + chunk) next = next < want ? (next * 2 < want ? next * 2 : want) : want;
+            buf.data = clack_realloc(buf.data, next);
+            buf.cap = next;
+        }
+        size_t n = fread((uint8_t *)buf.data + total, 1, chunk, f);
+        total += n;
+        if (n < chunk) {
+            if (ferror(f)) { fclose(f); clack_vec_drop(&buf); return fs_error(err_out, "read", path); }
+            break;
+        }
+    }
+    fclose(f);
+    buf.len = total;
+    if (out) *out = buf; else clack_vec_drop(&buf);
+    return true;
+}
+
 static bool write_and_close(FILE *f, ClackString content) {
     bool ok = !content.len || fwrite(content.data, 1, content.len, f) == content.len;
     if (fclose(f)) ok = false;
@@ -5425,7 +5463,7 @@ static int run_shell(const char *cmd) {
 }
 
 static void run_child(ClackString program, ClackVec args, ClackString cwd,
-                      int64_t timeout_ms, ClackCmdOutput *r) {
+                      int64_t timeout_ms, const ClackString *stdin_data, ClackCmdOutput *r) {
     ClackCStr prog_c, cwd_c;
     clack_cstr_open(&prog_c, program);
     clack_cstr_open(&cwd_c, cwd);
@@ -5437,21 +5475,23 @@ static void run_child(ClackString program, ClackVec args, ClackString cwd,
         clack_cstr_open(&arg_cs[i], ((ClackString *)args.data)[i]);
         argv[i + 1] = (char *)arg_cs[i].p;
     }
-    int pipes[3][2];
+    int pipes[4][2];
+    int need_pipes = stdin_data ? 4 : 3;
     int made = 0;
     bool stoppable = clack_stoppable();
     bool timed = timeout_ms > 0 || stoppable;
     while (atomic_flag_test_and_set(&launch_lock)) sched_yield();
-    while (made < 3 && make_pipe(pipes[made])) ++made;
+    while (made < need_pipes && make_pipe(pipes[made])) ++made;
     int64_t start = timed ? clack_time_monotonic_ns() : 0;
-    pid_t child = made == 3 ? fork() : -1;
+    pid_t child = made == need_pipes ? fork() : -1;
     if (child == 0) {
         /* Best-effort process group isolation: parent also calls setpgid(child, child)
          * after fork. On macOS XNU, concurrent setpgid(0, 0) can return EPERM when the
          * parent wins the race; never abort execv on a harmless setpgid EPERM. */
         if (timed) (void)setpgid(0, 0);
         child_signals();
-        if (dup2(pipes[0][1], STDOUT_FILENO) >= 0 && dup2(pipes[1][1], STDERR_FILENO) >= 0 &&
+        if ((!stdin_data || dup2(pipes[3][0], STDIN_FILENO) >= 0) &&
+            dup2(pipes[0][1], STDOUT_FILENO) >= 0 && dup2(pipes[1][1], STDERR_FILENO) >= 0 &&
             (!cwd.len || chdir(cwd_c.p) == 0)) {
             /* No PATH search is needed for batch workers. Preserve execvp's
              * script fallback for executable files without a shebang. */
@@ -5469,23 +5509,37 @@ static void run_child(ClackString program, ClackVec args, ClackString cwd,
     if (arg_cs != arg_stack) free(arg_cs);
     clack_cstr_close(&cwd_c);
     clack_cstr_close(&prog_c);
-    for (int i = 0; i < made; ++i) close(pipes[i][1]);
+    for (int i = 0; i < made && i < 3; ++i) close(pipes[i][1]);
+    if (made == 4) close(pipes[3][0]);
     if (child < 0) {
-        for (int i = 0; i < made; ++i) close(pipes[i][0]);
+        for (int i = 0; i < made && i < 3; ++i) close(pipes[i][0]);
+        if (made == 4) close(pipes[3][1]);
         clack_str_push_cstr(&r->stderr_str, strerror(saved));
         return;
+    }
+    int in_fd = -1;
+    size_t in_off = 0;
+    if (stdin_data) {
+        if (stdin_data->len > 0) {
+            in_fd = pipes[3][1];
+            int fl = fcntl(in_fd, F_GETFL, 0);
+            if (fl >= 0) (void)fcntl(in_fd, F_SETFL, fl | O_NONBLOCK);
+        } else {
+            close(pipes[3][1]);
+        }
     }
     /* Set the group in both processes to cover a short deadline before exec.
      * The third pipe closes on exec; a written errno distinguishes launch
      * failure from a successful launch returning exit code 127. */
     if (timed) setpgid(child, child);
-    struct pollfd fds[4];
-    fds[3] = (struct pollfd){stoppable ? clack_stop_ops->wake_fd() : -1, POLLIN, 0};
+    struct pollfd fds[5];
     for (int i = 0; i < 3; ++i) fds[i] = (struct pollfd){pipes[i][0], POLLIN, 0};
+    fds[3] = (struct pollfd){in_fd, POLLOUT, 0};
+    fds[4] = (struct pollfd){stoppable ? clack_stop_ops->wake_fd() : -1, POLLIN, 0};
     int active = 3, launch_error = 0, status = 0;
     bool expired = false, captured = true;
     pid_t waited = 0;
-    while (active || timed) {
+    while (active || fds[3].fd >= 0 || timed) {
         int delay = -1;
         if (timed) {
             /* A command can close both streams before it exits. Don't let
@@ -5508,10 +5562,23 @@ static void run_child(ClackString program, ClackVec args, ClackString cwd,
             delay = left > INT_MAX ? INT_MAX : (int)left;
             if (!active && (delay < 0 || delay > 2)) delay = 2;
         }
-        if (poll(fds, stoppable ? 4 : 3, delay) < 0) {
+        if (poll(fds, stoppable ? 5 : 4, delay) < 0) {
             if (errno == EINTR) continue;
             captured = false;
             break;
+        }
+        if (fds[3].fd >= 0 && fds[3].revents) {
+            if (fds[3].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                close(fds[3].fd); fds[3].fd = -1;
+            } else if (fds[3].revents & POLLOUT) {
+                ssize_t w = write(fds[3].fd, stdin_data->data + in_off, stdin_data->len - in_off);
+                if (w > 0) {
+                    in_off += (size_t)w;
+                    if (in_off >= stdin_data->len) { close(fds[3].fd); fds[3].fd = -1; }
+                } else if (w < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    close(fds[3].fd); fds[3].fd = -1;
+                }
+            }
         }
         for (int i = 0; i < 3; ++i) {
             if (!fds[i].revents) continue;
@@ -5537,7 +5604,7 @@ static void run_child(ClackString program, ClackVec args, ClackString cwd,
         kill(child, SIGKILL);
         if (expired) clack_str_push_cstr(&r->stderr_str, "\nprocess timeout exceeded");
     }
-    for (int i = 0; i < 3; ++i) if (fds[i].fd >= 0) close(fds[i].fd);
+    for (int i = 0; i < 4; ++i) if (fds[i].fd >= 0) close(fds[i].fd);
     if (!waited) {
         do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
     }
@@ -5592,7 +5659,17 @@ ClackCmdOutput clack_proc_run_timeout(ClackString program, ClackVec args, ClackS
     ClackCmdOutput r = {-1, clack_str_new(), clack_str_new(), false};
     bool valid = path_ok(program) && os_string(cwd) && (!args.len || args.elem_size == sizeof(ClackString));
     for (size_t i = 0; valid && i < args.len; ++i) valid = os_string(((ClackString *)args.data)[i]);
-    if (valid) run_child(program, args, cwd, timeout_ms, &r);
+    if (valid) run_child(program, args, cwd, timeout_ms, NULL, &r);
+    else clack_str_push_cstr(&r.stderr_str, "invalid program, argument, or working directory");
+    return r;
+}
+
+ClackCmdOutput clack_proc_run_timeout_stdin(ClackString program, ClackVec args, ClackString cwd,
+                                           int64_t timeout_ms, ClackString stdin_data) {
+    ClackCmdOutput r = {-1, clack_str_new(), clack_str_new(), false};
+    bool valid = path_ok(program) && os_string(cwd) && (!args.len || args.elem_size == sizeof(ClackString));
+    for (size_t i = 0; valid && i < args.len; ++i) valid = os_string(((ClackString *)args.data)[i]);
+    if (valid) run_child(program, args, cwd, timeout_ms, &stdin_data, &r);
     else clack_str_push_cstr(&r.stderr_str, "invalid program, argument, or working directory");
     return r;
 }

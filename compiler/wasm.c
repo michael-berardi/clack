@@ -137,7 +137,7 @@ int clack_wasm_cc_args(const char **args, const char *cc, const char *target, in
 }
 
 /* ---- the runtime ---- */
-static const char *const units[] = {"wasm", "rt", "std", "thread", "net", "ml", "check"};
+static const char *const units[] = {"wasm", "rt", "std", "thread", "net", "gpu", "ml", "check"};
 /* Each of C's headers is this one. */
 static const char *const headers[] = {"dirent", "errno", "fcntl", "float", "grp", "inttypes", "limits", "locale", "math", "netdb", "poll", "pthread", "pwd", "sched",
     "setjmp", "signal", "stdarg", "stdbool", "stddef", "stdint", "stdio", "stdlib", "string", "strings", "termios", "time", "unistd", "wchar", "assert", "ctype",

@@ -126,7 +126,7 @@ static bool depends_on_nothing(const char *s, size_t n) {
 static bool only_looks(const char *s, size_t n) {
     static const char *const of[] = {"clack_time_*", "clack_std_time_*", "clack_thread_*", "clack_task_*", "clack_mutex_*", "clack_chan_*", "clack_sync_*", "clack_atomic_*", "clack_std_atom_*", "clack_std_lock_*", "clack_std_cond_*", "clack_std_seat_*", "clack_std_gate_*",
         "clack_std_bell_*", "clack_std_thread_*", "clack_std_task_*", "clack_claim", "clack_stop*", "clack_at_thread_end", "clack_env_var", "clack_env_args", "clack_env_current_dir", "clack_env_home_dir", "clack_env_temp_dir", "clack_std_env_get", "clack_std_env_all", "clack_std_env_dir",
-        "clack_ml_*", "clack_float_*", "clack_std_proc_id", "CLACK_DONE", "CLACK_PERMITS", "CLACK_WATCH", "CLACK_QUEUE", "CLACK_BROADCAST", NULL};
+        "clack_gpu_*", "clack_ml_*", "clack_float_*", "clack_std_proc_id", "CLACK_DONE", "CLACK_PERMITS", "CLACK_WATCH", "CLACK_QUEUE", "CLACK_BROADCAST", NULL};
     return in_list(s, n, of);
 }
 static bool plain_c(const char *s, size_t n) {

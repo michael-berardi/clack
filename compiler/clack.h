@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CLACK_VERSION "0.10.13"
+#define CLACK_VERSION "0.11.0"
 #define CLACK_SCHEMA_VERSION "1.0.0"
 
 /* ---- Arena Allocator ---- */
@@ -1116,6 +1116,7 @@ typedef struct CodegenOpts {
     struct CUnits { StrBuf *v; int n; } *units;  /* a long program also in parts that are compiled side by side; none for a short one */
     bool opt_size;           /* prefer smaller code over aggressive unrolling/inlining */
     bool disable_opts;       /* skip optional fast-path loop transforms (used by --diff-opt) */
+    bool gpu;                /* route eligible std::ml ops through Metal GPU with CPU fallback (--gpu) */
     struct BuildFacts *facts; /* optional optimizer facts collector (--emit-facts) */
 } CodegenOpts;
 
@@ -1203,8 +1204,8 @@ bool clack_cas_ensure_runtime(const char *rt_dir, const char *cc,
 /* Optional runtime modules. The core archive (libclack_rt.a) stays free of
  * sockets, threads and libcurl; each module below is its own lazily built
  * CAS archive, linked only into programs whose generated C references it. */
-enum { CLACK_RT_MOD_SIM = 1u, CLACK_RT_MOD_HTTP = 2u, CLACK_RT_MOD_NET = 4u, CLACK_RT_MOD_THREAD = 8u, CLACK_RT_MOD_ML = 16u, CLACK_RT_MOD_STD = 32u, CLACK_RT_MOD_CHECK = 64u, CLACK_RT_MOD_COUNT = 7 };
-const char *clack_runtime_mod_name(int index);       /* "sim", "http", "net", "thread", "ml", "std", "check" */
+enum { CLACK_RT_MOD_SIM = 1u, CLACK_RT_MOD_HTTP = 2u, CLACK_RT_MOD_NET = 4u, CLACK_RT_MOD_THREAD = 8u, CLACK_RT_MOD_GPU = 16u, CLACK_RT_MOD_ML = 32u, CLACK_RT_MOD_STD = 64u, CLACK_RT_MOD_CHECK = 128u, CLACK_RT_MOD_COUNT = 8 };
+const char *clack_runtime_mod_name(int index);       /* "sim", "http", "net", "thread", "gpu", "ml", "std", "check" */
 unsigned clack_runtime_mods_used(const char *c_text); /* CLACK_RT_MOD_* bit set */
 /* core_lib_path is the archive returned by clack_cas_ensure_runtime; the
  * module is compiled against the header published beside it. out_deps
@@ -1247,6 +1248,7 @@ typedef struct BuildRequest {
     bool verify_strict;
     bool no_cache;
     bool strip_binary;
+    bool gpu;
     bool verbose;
     const char *loader_out_path; /* --emit-loader path: JavaScript that loads a WebAssembly module */
     bool locked, offline;        /* packages: keep clack.lock as it is; ask no network */

@@ -875,7 +875,7 @@ void clack_cas_leave(bool prune) {
 
 /* Optional runtime modules, in link order: a module may only depend on the
  * modules after it and on the core archive. */
-static const char *const rt_mods[CLACK_RT_MOD_COUNT] = {"sim", "http", "net", "thread", "ml", "std", "check"};
+static const char *const rt_mods[CLACK_RT_MOD_COUNT] = {"sim", "http", "net", "thread", "gpu", "ml", "std", "check"};
 
 const char *clack_runtime_mod_name(int index) {
     return index >= 0 && index < CLACK_RT_MOD_COUNT ? rt_mods[index] : NULL;
@@ -894,6 +894,7 @@ static unsigned runtime_module(const char *name, size_t len) {
     if (PREFIX("thread_") || PREFIX("task_") || PREFIX("mutex_") || PREFIX("chan_") || PREFIX("sync_") ||
         PREFIX("atomic_") || EXACT("proc_run_batch") || PREFIX("std_task_") || PREFIX("std_bell_") || PREFIX("std_seat_"))
         return CLACK_RT_MOD_THREAD;
+    if (PREFIX("gpu_")) return CLACK_RT_MOD_GPU;
     if (PREFIX("ml_") || PREFIX("float_") || PREFIX("fs_mmap_") || PREFIX("ipc_shm_")) return CLACK_RT_MOD_ML;
     if (PREFIX("std_")) return CLACK_RT_MOD_STD;
     if (EXACT("check_main") || EXACT("bench_main")) return CLACK_RT_MOD_CHECK;

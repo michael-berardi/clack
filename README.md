@@ -45,6 +45,7 @@ Tests only check the inputs you remembered to write. Clack proves your function 
 - **Compile-time contract proofs:** Declare `requires` and `ensures` right on functions. Clack proves invariants statically and eliminates redundant runtime bounds and overflow checks once proved.
 - **Checked by default at runtime too:** Arithmetic overflow, out-of-bounds indexing, divide-by-zero, and unproved contracts stay checked in release builds unless statically eliminated.
 - **Built-in property testing and concurrency exploration:** Parameterized tests generate inputs automatically and shrink failures to the minimal counterexample; thread tests explore hundreds of interleavings and replay the failing schedule deterministically. [Testing guide](docs/testing.md)
+- **Metal GPU acceleration with clean CPU fallback:** Use `std::gpu` (or pass `--gpu` / `[build] gpu = true`) for demand-linked Apple Metal / MPS matrix compute, unified-memory buffers, and custom MSL kernels with zero extra link dependencies and automatic CPU fallback.
 - **IDE support and WebAssembly out of the box:** Run `clack lsp` for live types and proof status in [your editor](editors/README.md), or compile the same code to [WebAssembly](docs/wasm.md).
 - **Zero-script package manager:** `clack add args` installs content-addressed packages from [17 official libraries](docs/packages.md#whats-there) without running arbitrary code.
 

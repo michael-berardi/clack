@@ -142,7 +142,7 @@ void diag_print_human(const DiagList *dl, const SourceSet *ss, FILE *out) {
         if (sf) fprintf(out, " --> %s:%" PRIu32 ":%" PRIu32 "\n", sf->shown ? sf->shown : sf->path, d->span.line, d->span.col);
         excerpt(out, sf, d->span, fg, reset);
         if (d->note) fprintf(out, "  = note: %s\n", d->note);
-        if (d->level == DIAG_ERROR && sf && sf->from_eval_arg && (!strcmp(d->code, "CL1001") || !strcmp(d->code, "CL2001") || !strcmp(d->code, "CL3005") || !strcmp(d->code, "CL3009")) && (!d->note || !strstr(d->note, "clack -e -")))
+        if (d->level == DIAG_ERROR && sf && sf->from_eval_arg && (!strcmp(d->code, "CL1001") || !strcmp(d->code, "CL2001") || !strcmp(d->code, "CL3005") || !strcmp(d->code, "CL3009")) && (!d->note || (!strstr(d->note, "clack -e -") && !strstr(d->note, "did you mean") && !strstr(d->note, "call it with `!`"))))
             fprintf(out, "  = note: If the shell stripped quotes or escapes from `clack -e '...'`, pass the script on stdin instead: `clack -e - <<'CL'`.\n");
         if (d->fix.present) fprintf(out, "  = help: %s: `%s`\n",
                                     d->fix.message ? d->fix.message : "replace with", d->fix.replacement);

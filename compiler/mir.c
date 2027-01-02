@@ -620,7 +620,7 @@ static TypeExpr *library_result(Lower *l,TypeExpr *on,const char *n) {
         for (int i=0;texts[i];i++) if (eq(n,texts[i])) { TypeExpr *t=new_type(l,TY_INFER,LIBRARY,NULL); t->text=true; return t; }
         if (of->text) return new_type(l,TY_INFER,LIBRARY,NULL);
     }
-    static const char *const made[]={"replace","replacen","to_uppercase","to_lowercase","to_ascii_uppercase","to_ascii_lowercase",NULL};
+    static const char *const made[]={"replace","replacen","replace_once","to_uppercase","to_lowercase","to_ascii_uppercase","to_ascii_lowercase",NULL};
     if (of->kind==TY_NAMED && eq(of->name,"String")) for (int i=0;made[i];i++) if (eq(n,made[i])) return text_out(l);
     if (of->handed_out && on==of && ((!strncmp(n,"unwrap",6) && !eq(n,"unwrap_err")) || eq(n,"expect"))) return text_out(l);  /* `current_dir()` is the text already */
     if (own_text(of)) return on==of && ((!strncmp(n,"unwrap",6) && !eq(n,"unwrap_err")) || eq(n,"expect"))?text_out(l):plain_hole(l,of);
