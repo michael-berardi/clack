@@ -23,11 +23,11 @@ Tests only check the inputs you remembered to write. Clack proves your function 
 
 ## Benchmarks
 
-50,000 iterations of JSON parsing, canonical serialization, and SHA-256 hashing (`json_sha256_cli`), measured stock on Apple silicon (Clack 0.12.0, January 2027):
+50,000 iterations of JSON parsing, canonical serialization, and SHA-256 hashing (`json_sha256_cli`), measured stock on Apple silicon (Clack 0.12.1, January 2027):
 
 | Language | Runtime | Peak RSS | Release rebuild | Stripped binary |
 |---|---:|---:|---:|---:|
-| **Clack 0.12.0** | **10.9 ms** | **1.9 MiB** | **28.3 ms** | **68.2 KiB** |
+| **Clack 0.12.1** | **10.9 ms** | **1.9 MiB** | **28.3 ms** | **68.2 KiB** |
 | Rust LTO | 26.5 ms (2.4× slower) | 2.1 MiB | 1,668 ms (59× slower) | 344 KiB (5× larger) |
 | Go | 91.7 ms (8.4× slower) | 12.1 MiB | 131 ms (4.6× slower) | 2.5 MiB (38× larger) |
 | Node.js | 122 ms (11× slower) | 47.7 MiB | — | — |

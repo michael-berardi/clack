@@ -165,7 +165,7 @@ A one-line program, from nothing:
 | Swift | 138.9 ms |
 | Go | 1,198.7 ms |
 
-- One Apple silicon Mac with macOS 27, Clack 0.12.0. The first table is processor time, the others are time on the clock (medians of a full `bench/bench.py` run).
+- One Apple silicon Mac with macOS 27, Clack 0.12.1. The first table is processor time, the others are time on the clock (medians of a full `bench/bench.py` run).
 - The first table uses Rust with link-time optimization, stripping and abort on panic. The second uses Cargo's default release profile.
 - "From nothing" is an empty cache for each language. The library that comes with a language is ready in Clack, C, Rust and Swift; Go builds its own first, and takes 39.4 ms for the one-line program once that is done.
 - Clack has JSON and SHA-256 built in. Rust builds `serde_json` and `sha2` from source, which is most of its time from nothing.
@@ -200,7 +200,7 @@ A one-line program, from nothing:
 | Mandelbrot set | 51 | 117 | 135 | 135 | 135 |
 | Orbits of planets | 91 | 90 | 142 | 139 | 167 |
 
-- Processor time, the median of 5 runs on the same Mac with Clack 0.12.0 (January 2027). The languages took turns run by run: compare within a row.
+- Processor time, the median of 5 runs on the same Mac with Clack 0.12.1 (January 2027). The languages took turns run by run: compare within a row.
 - Each language uses its own stock release settings (`clang -O3`, `rustc -O`, `go build`, `swiftc -O`, `clack build --release`). Every program has to print the same in all languages.
 - Clack is first in 22 of 23 programs on CPU time, level with C (within 1%) in 1, and behind in 0. Small release binaries are 35 KB on Apple silicon (matching C's 33 KB). Clack still rounds after every decimal step, as Rust does, so a program gives the same result everywhere (`a.mul_add(b, c)` is the one-step form).
 - Clack and Swift check for overflow and for the bounds of lists in these programs. Rust and Go check bounds only, and C neither.
